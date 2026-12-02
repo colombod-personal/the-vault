@@ -77,12 +77,12 @@ def test_section_10_carries_no_session_ids():
     assert not re.search(r"local_[0-9a-f]{8}-", _section_10())
 
 
-def test_section_10_says_devbox_is_headless_and_what_that_limits():
+def test_section_10_says_the_server_is_headless_and_what_that_limits():
     s = _flat()
-    for needed in ("### Where a session can work: devbox is a headless server", "empty display setting",
+    for needed in ("### Where a session can work: the headless server", "empty display setting",
                    "no browser binary", "headless Playwright", "not configured", "`vault-csw`", "**It cannot:**",
                    "A headless pass is a test, not evidence about production or about the assistants",
-                   "the host-CLI runs of `vault-wxy.9`, run on the owner's PC"):
+                   "the host-CLI runs of `vault-wxy.9`, run on the owner's desktop"):
         assert needed in s, needed
 
 

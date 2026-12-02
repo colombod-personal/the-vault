@@ -184,12 +184,12 @@ claim in the bead is the only authority**: not a chat remark, not a title, not w
    in the bead's notes and the session list; a person only decides when both holders are live and the work really
    overlaps.
 
-**Where beads runs.** On the owner's Windows PC, Smart App Control blocks the unsigned `bd.exe`, so `bd` is a wrapper
-(`%USERPROFILE%\.local\bin\bd`, `bd.cmd`) that runs every command on the owner's Ubuntu server over Tailscale, in the
+**Where beads runs.** On the owner's desktop, the operating system blocks the unsigned `bd.exe`, so `bd` is a wrapper
+that runs every command on the headless server over a private network, in the
 Vault's beads workspace on a shared Dolt server that starts on boot. Agents just type `bd ...`. An agent that can't reach it
 (a cloud sandbox) says so in its pull request, and the next local session records the steps in beads.
 
-**Running the checks.** Smart App Control also blocks the Vault's Python on the owner's PC. `vault-check` (same folder) runs
+**Running the checks.** The same block applies to the Vault's Python on the owner's desktop. `vault-check` (same folder) runs
 `scripts/prepush.py` for the current branch on that server, with the same Postgres as CI: `vault-check`, or
 `vault-check --full`. Section 7 applies: never push a pull request that `vault-check` hasn't passed. Concurrent sessions
 use different lanes (`VAULT_CHECK_LANE=a|b|c|d`, or `vault-check-local` lanes in WSL): one run per lane. The tool holds a
@@ -219,7 +219,7 @@ project your role is to be the main interface between me, the user and all the o
 project." This section is how that works. Section 8 still decides who owns a bead.
 
 **What is the owner's and what is proposed.** The Chief of Staff role, the Delivery Manager's definition, the rule for what the
-Chief of Staff may decide, and the devbox paragraph quote the owner. The rest (the roles table, who is asked for what, the
+Chief of Staff may decide, and the headless-server paragraph quote the owner. The rest (the roles table, who is asked for what, the
 message rules) is the Chief of Staff's **proposed operating rules**, written from the roster the Progress Observer keeps in
 bead `vault-br6` and from sections 1 to 9. They stand until the owner changes them.
 
@@ -276,13 +276,13 @@ Observer. Read it; do not recall it. Titles change; the roles below are what rou
   another role is a claim change in the bead (section 8), not a chat remark.
 - The cloud route for the docs family was withdrawn (`vault-br6`, 2026-10-12); docs work goes to a General Worker.
 
-### Where a session can work: devbox is a headless server
+### Where a session can work: the headless server
 
-The owner's words (2026-10-12, tidied: typos fixed): devbox "is a headless machine so its workers have limited actions";
+The owner's words (2026-10-12, tidied: typos fixed): the headless server "is a headless machine so its workers have limited actions";
 it "should be able to perform browsers validation with headless playwright if configured". **Read live on 2026-10-12, not
 the owner's words:** it is an Ubuntu server with an empty display setting (`DISPLAY`) and no browser binary installed, so it
 has no screen for a desktop app or a signed-in browser. Work sent there is limited to what a shell can do, and a brief or a
-claim that needs more says so and goes to a session on the owner's PC.
+claim that needs more says so and goes to a session on the owner's desktop.
 
 - **It can:** run `bd` (beads), `git`, `vault-check` (and `vault-check --full`) against Postgres in its lanes, tests and
   builds, and make reads of production and calls to the twin universe over HTTP. Against production it only reads, or uses
@@ -290,10 +290,10 @@ claim that needs more says so and goes to a session on the owner's PC.
 - **It can, once configured: browser validation of the Vault's own web pages** (website, sign-in, upload page, the twin
   universe in `twins/server.py`) with headless Playwright (headless Chromium, with screenshots). **Read on 2026-10-12 it is
   not configured**: no Playwright package, no browser binary, no display. Configuring it is bead `vault-csw`. Until that
-  bead is verified, nobody reports a browser check as run on devbox.
+  bead is verified, nobody reports a browser check as run on the headless server.
 - **It cannot:** drive the ChatGPT or Claude desktop apps, use the owner's signed-in claude.ai or ChatGPT, click a consent
-  screen, or use computer use. Those checks, and the host-CLI runs of `vault-wxy.9`, run on the owner's PC (the real-app
-  rows of `vault-wxy.7`, one session at a time). Tests on the owner's PC also run in WSL with `vault-check-local`.
+  screen, or use computer use. Those checks, and the host-CLI runs of `vault-wxy.9`, run on the owner's desktop (the real-app
+  rows of `vault-wxy.7`, one session at a time). Tests on the owner's desktop also run in WSL with `vault-check-local`.
 - **A headless pass is a test, not evidence about production or about the assistants.** It checks the Vault's pages against
   the twin universe or a local server. A real-app row (section 2) is what shows the artifact players get, in the app they
   use.

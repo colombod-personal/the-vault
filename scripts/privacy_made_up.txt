@@ -1,0 +1,44 @@
+# Made-up or public values that a test or a document may hold. scripts/check_privacy.py refuses any other home-folder
+# user name and any other email address in a tracked file. One per line, lower case; "home:name" is a folder name.
+# Adding a line is a decision a reviewer sees: add only a value that belongs to no real person.
+#
+# Made-up people and mailboxes used by tests:
+a@b.cd
+a@c.de
+abc123@privaterelay.appleid.com
+ann.lee@dmail.example.uk
+ann@gmail.com
+ann@outlook.com
+ann@privaterelay.appleid.com
+b@c.de
+bo@gmail.com
+bo@outlook.com
+bob@gmail.com
+cy@gmail.com
+cy@icloud.com
+cy@privaterelay.appleid.com
+dee@contoso.com
+eve@gmail.com
+eve@privaterelay.appleid.com
+evil.example@files.oaiusercontent.com
+evil@outlook.com
+gil@gmail.com
+h@privaterelay.appleid.com
+home:jsmith
+home:testbox
+new@gmail.com
+o@gmail.com
+p@ep-x-pooler.eu-central-1.aws.neon.tech
+pw@files.oaiusercontent.com
+r@gmail.com
+un@gmail.com
+x@privaterelay.appleid.com
+x@y.zz
+
+# Public addresses of companies and of the project itself, named in documents and tests:
+login@mtgvault.cards
+user@mtgvault.cards
+support@moxfield.com
+contact@archidekt.com
+delivered@resend.dev
+onboarding@resend.dev
