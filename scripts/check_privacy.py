@@ -27,12 +27,14 @@ MADE_UP = Path(__file__).with_name("privacy_made_up.txt")
 DENIED = Path(__file__).with_name("privacy_denied.txt")
 # files that hold such values by design, or are not text anyone wrote
 SKIP = {"scripts/privacy_made_up.txt", "scripts/privacy_denied.txt", "requirements-lock.txt", "package-lock.json", "web/package-lock.json"}
-PLACEHOLDER_HOMES = {"user", "you", "name", "me", "x", "u", "runner", "someone", "example"}
+PLACEHOLDER_HOMES = {"user", "you", "name", "me", "x", "u", "runner", "someone", "example", "public", "shared", "linuxbrew", "default"}
 PLACEHOLDER_PASSWORDS = {"vault", "password", "pass", "secret", "changeme", "postgres", "test", "xxx", "user"}
 RESERVED = re.compile(r"(?:^|\.)(?:example(?:\.(?:com|org|net))?|test|invalid|localhost|local)$|^users\.noreply\.github\.com$")
 CODE_ENDINGS = {"md", "js", "ts", "py", "json", "yml", "yaml", "png", "jpg", "css", "html", "svg", "get", "post", "put", "delete", "patch"}
 
-HOME = re.compile(r"(?<![\w.-])(?:/home/|/Users/|/mnt/[a-z]/Users/|[A-Za-z]:\\{1,2}Users\\{1,2})(?P<name>[A-Za-z_][\w.-]*)", re.IGNORECASE)
+HOME = re.compile(  # /home and /Users are exact (a web route /users/list is not a folder); Windows and WSL paths ignore case
+    r"(?<![\w.-])(?:/home/|/Users/|(?i:/mnt/[a-z]/Users/|[A-Za-z]:\\{1,2}Users\\{1,2}))(?P<name>[A-Za-z_][\w.-]*)"
+)
 EMAIL = re.compile(r"(?<![\w.%+-])(?P<local>[A-Za-z0-9._%+-]+)@(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b")
 KEY = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{30,}|sk-proj-[A-Za-z0-9_-]{30,}"

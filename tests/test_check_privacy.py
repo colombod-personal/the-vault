@@ -34,7 +34,7 @@ def test_each_kind_of_private_value_is_found_with_its_line():
 
 
 @pytest.mark.parametrize("fine", [
-    "/".join(["", "home", "runner", "work"]), "/".join(["", "home", "someone", "x.csv"]), "$HOME/x and ~/x",
+    "/".join(["", "home", "runner", "work"]), "/".join(["", "users", "profile"]), "fetch(\"/users/list\")", "/".join(["", "Users", "Public", "x"]), "/".join(["", "home", "linuxbrew", "x"]), "/".join(["", "home", "someone", "x.csv"]), "$HOME/x and ~/x",
     "ann" + "@" + "example.com", "a" + "@" + "host.test", "git" + "@" + "github.com:o/r.git", "noreply" + "@" + "anthropic.com",
     "x" + "@" + "users.noreply.github.com", "see spec" + "@" + "notes.md", "@app.get(\"/x\")", "\\n" + "@" + "app.get",
     "postgresql://" + "vault:vault" + "@localhost/vault", "postgresql://" + "u:" + "$PASSWORD" + "@h/db", "ghp_short",
@@ -79,9 +79,9 @@ def test_the_tracked_files_of_this_repository_are_clean():
 def test_other_shapes_of_the_same_values_are_found():
     macos = "/".join(["", "Users", "zed", "x"])
     wsl = "/".join(["", "mnt", "c", "Users", "zed", "x"])
-    upper = "/".join(["", "HOME", "zed", "x"])
+    wsl_lower = "/".join(["", "mnt", "d", "users", "zed", "x"])
     lower_windows = "c:" + "\\" + "users" + "\\" + "zed"
-    for value in (macos, wsl, upper, lower_windows):
+    for value in (macos, wsl, wsl_lower, lower_windows):
         assert kinds(value) == ["a home folder with a user name"], value
     # an address straight after an escaped line break, as in a Python or JSON string
     assert kinds("print('a\\" + "n" + MAIL + "')") == ["an email address"]
