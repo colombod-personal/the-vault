@@ -30,8 +30,8 @@ DENIED = Path(__file__).with_name("privacy_denied.txt")
 SKIP = {"scripts/privacy_made_up.txt", "scripts/privacy_denied.txt", "requirements-lock.txt", "package-lock.json", "web/package-lock.json"}
 PLACEHOLDER_HOMES = {"user", "you", "name", "me", "x", "u", "runner", "someone", "example", "public", "shared", "linuxbrew", "default"}
 PLACEHOLDER_PASSWORDS = {"vault", "password", "pass", "secret", "changeme", "postgres", "test", "xxx", "user"}
-# a whole placeholder: $VAR, ${VAR}, <name>, {name}, %(name)s, ****, ....
-PLACEHOLDER_FORM = re.compile(r"\$\{?\w+\}?|<[^<>]+>|\{[^{}]*\}|%\(\w+\)s|\*{3,}|\.{3,}")
+# a whole placeholder, a name made of letters: $VAR, ${VAR}, <name>, {name}, %(name)s, ****, ....
+PLACEHOLDER_FORM = re.compile(r"\$\{?[A-Za-z_]+\}?|<[A-Za-z_ -]+>|\{[A-Za-z_ -]+\}|%\([A-Za-z_]+\)s|\*{3,}|\.{3,}")
 RESERVED = re.compile(r"(?:^|\.)(?:example(?:\.(?:com|org|net))?|test|invalid|localhost|local)$|^users\.noreply\.github\.com$")
 CODE_ENDINGS = {"js", "ts", "json", "yml", "yaml", "png", "jpg", "css", "html", "svg", "get", "post", "put", "delete", "patch"}
 
@@ -89,7 +89,7 @@ def findings(text: str, allowed: set[str], never: frozenset[str] | set[str] = fr
     found: list[tuple[int, str, str]] = []
     for number, line in enumerate(text.splitlines(), 1):
         for word in TOKEN.finditer(line):
-            if never and len(word.group(0)) <= 80 and names_in(word.group(0), never):
+            if never and names_in(word.group(0), never):
                 found.append((number, "a name on the denied list", word.group(0)))
         for m in HOME.finditer(line):
             name = m.group("name").lower()

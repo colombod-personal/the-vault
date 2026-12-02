@@ -105,6 +105,7 @@ def test_a_database_address_with_a_password_is_found_in_any_case_and_with_a_shor
 
 def test_a_denied_name_is_found_in_any_case_inside_a_longer_word_or_a_compound_and_without_printing_it():
     name = "zedbox" + "7"
+    assert privacy.findings("a-" * 5000 + name, set(), {privacy.entry(name)}), "even inside a very long token"
     never = {privacy.entry(name)}
     for text in (name, name.upper(), f"deploy to {name}-team", f"{name}.example.org", f"x_{name}", f"{name}2", f"my{name}pc", f"{name}_team"):
         found = privacy.findings(text, set(), never)
@@ -130,7 +131,8 @@ def test_the_denied_list_holds_only_hashes_and_lengths_and_the_hash_command_matc
 @pytest.mark.parametrize("secret", [
     "sk-svcacct-" + "Zq9" * 14, "sk-proj-" + "Zq9_" * 12,
     "postgresql+psycopg://" + "app:" + "Zq9r8w7v" + "@db.internal/app", "mysql+pymysql://" + "app:" + "Zq9r8w7v" + "@db.internal/app",
-    "postgresql://" + "app:" + ".Zq9r8w7v" + "@db.internal/app", "postgresql://" + "app:" + "$Zq9r8w7v" + "@db.internal/app",
+    "postgresql://" + "app:" + ".Zq9r8w7v" + "@h/db", "postgresql://" + "app:" + "$Zq9r8w7v" + "@h/db",
+    "postgresql://" + "app:" + "{Zq9r8w7v}" + "@h/db", "postgresql://" + "app:" + "<Zq9r8w7v>" + "@h/db",
     "zed.q" + "@" + "corp-mail.md", "zed.q" + "@" + "corp-mail.py",
 ])
 def test_these_gaps_found_by_review_are_closed(secret):
