@@ -36,7 +36,7 @@ def test_each_kind_of_private_value_is_found_with_its_line():
 @pytest.mark.parametrize("fine", [
     "/".join(["", "home", "runner", "work"]), "/".join(["", "users", "profile"]), "fetch(\"/users/list\")", "/".join(["", "Users", "Public", "x"]), "/".join(["", "home", "linuxbrew", "x"]), "/".join(["", "home", "someone", "x.csv"]), "$HOME/x and ~/x",
     "ann" + "@" + "example.com", "a" + "@" + "host.test", "git" + "@" + "github.com:o/r.git", "noreply" + "@" + "anthropic.com",
-    "x" + "@" + "users.noreply.github.com", "see spec" + "@" + "notes.md", "@app.get(\"/x\")", "\\n" + "@" + "app.get",
+    "x" + "@" + "users.noreply.github.com", "@app.get(\"/x\")", "\\n" + "@" + "app.get",
     "postgresql://" + "vault:vault" + "@localhost/vault", "postgresql://" + "u:" + "$PASSWORD" + "@h/db", "ghp_short",
 ])
 def test_placeholders_and_reserved_values_are_not_found(fine):
@@ -103,18 +103,44 @@ def test_a_database_address_with_a_password_is_found_in_any_case_and_with_a_shor
     assert kinds(address) == ["a database address with a password"]
 
 
-def test_a_denied_name_is_found_in_any_case_inside_a_longer_word_and_without_printing_it():
+def test_a_denied_name_is_found_in_any_case_inside_a_longer_word_or_a_compound_and_without_printing_it():
     name = "zedbox" + "7"
-    never = {privacy.digest(name)}
-    for text in (name, name.upper(), f"deploy to {name}-team", f"{name}.example.org", f"x_{name}"):
+    never = {privacy.entry(name)}
+    for text in (name, name.upper(), f"deploy to {name}-team", f"{name}.example.org", f"x_{name}", f"{name}2", f"my{name}pc", f"{name}_team"):
         found = privacy.findings(text, set(), never)
         assert [kind for _, kind, _ in found] == ["a name on the denied list"], text
     assert privacy.findings("a different box", set(), never) == []
+    # a compound name is denied as a whole, and its parts alone are not
+    compound = {privacy.entry("zedbox" + "-team")}
+    assert privacy.findings("the " + "zedbox" + "-team", set(), compound)
+    assert privacy.findings("a team", set(), compound) == []
 
 
-def test_the_denied_list_holds_only_hashes_and_hashing_matches_the_check(capsys):
+def test_the_denied_list_holds_only_hashes_and_lengths_and_the_hash_command_matches_the_check(capsys):
     lines = [line.split("#")[0].strip() for line in privacy.DENIED.read_text(encoding="utf-8").splitlines()]
-    hashes = [line for line in lines if line]
-    assert hashes and all(len(h) == 64 and set(h) <= set("0123456789abcdef") for h in hashes)
+    entries = [line for line in lines if line]
+    assert entries
+    for line in entries:
+        digest, size = line.split(":")
+        assert len(digest) == 64 and set(digest) <= set("0123456789abcdef") and size.isdigit()
     assert privacy.main(["--hash", "Probe"]) == 0
-    assert capsys.readouterr().out.strip() == privacy.digest("probe") == privacy.digest("PROBE")
+    assert capsys.readouterr().out.strip() == privacy.entry("probe") == privacy.entry("PROBE") == privacy.digest("probe") + ":5"
+
+
+@pytest.mark.parametrize("secret", [
+    "sk-svcacct-" + "Zq9" * 14, "sk-proj-" + "Zq9_" * 12,
+    "postgresql+psycopg://" + "app:" + "Zq9r8w7v" + "@db.internal/app", "mysql+pymysql://" + "app:" + "Zq9r8w7v" + "@db.internal/app",
+    "postgresql://" + "app:" + ".Zq9r8w7v" + "@db.internal/app", "postgresql://" + "app:" + "$Zq9r8w7v" + "@db.internal/app",
+    "zed.q" + "@" + "corp-mail.md", "zed.q" + "@" + "corp-mail.py",
+])
+def test_these_gaps_found_by_review_are_closed(secret):
+    assert kinds(secret) != []
+
+
+@pytest.mark.parametrize("placeholder", [
+    "postgresql://" + "app:" + "$PASSWORD" + "@h/db", "postgresql://" + "app:" + "${DB_PASSWORD}" + "@h/db",
+    "postgresql+psycopg://" + "app:" + "<password>" + "@h/db", "postgresql://" + "app:" + "{password}" + "@h/db",
+    "postgresql://" + "app:" + "****" + "@h/db", "postgresql://" + "app:" + "%(password)s" + "@h/db",
+])
+def test_whole_placeholders_in_a_database_address_are_not_found(placeholder):
+    assert kinds(placeholder) == []

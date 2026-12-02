@@ -10,8 +10,9 @@ made-up test value, an access key, a database address with a real password.
 It prints the file, the line and the kind, never the value. A made-up address or user name that a test needs goes in
 ``scripts/privacy_made_up.txt``, one per line (``home:name`` for a folder name): adding to it is a decision a reviewer sees.
 A name that must never appear (a login, a machine, a team) is listed in ``scripts/privacy_denied.txt`` as its SHA-256, so the
-list names nobody: ``python scripts/check_privacy.py --hash <name>`` prints the line to add. A hash only hides a name from a
-casual reader; a short name can still be guessed from it.
+list names nobody: ``python scripts/check_privacy.py --hash <name>`` prints the line to add (the hash and the length, so the
+name is also found inside a longer word or a compound). A hash only hides a name from a casual reader; a short name can still
+be guessed from it.
 """
 
 from __future__ import annotations
@@ -29,21 +30,23 @@ DENIED = Path(__file__).with_name("privacy_denied.txt")
 SKIP = {"scripts/privacy_made_up.txt", "scripts/privacy_denied.txt", "requirements-lock.txt", "package-lock.json", "web/package-lock.json"}
 PLACEHOLDER_HOMES = {"user", "you", "name", "me", "x", "u", "runner", "someone", "example", "public", "shared", "linuxbrew", "default"}
 PLACEHOLDER_PASSWORDS = {"vault", "password", "pass", "secret", "changeme", "postgres", "test", "xxx", "user"}
+# a whole placeholder: $VAR, ${VAR}, <name>, {name}, %(name)s, ****, ....
+PLACEHOLDER_FORM = re.compile(r"\$\{?\w+\}?|<[^<>]+>|\{[^{}]*\}|%\(\w+\)s|\*{3,}|\.{3,}")
 RESERVED = re.compile(r"(?:^|\.)(?:example(?:\.(?:com|org|net))?|test|invalid|localhost|local)$|^users\.noreply\.github\.com$")
-CODE_ENDINGS = {"md", "js", "ts", "py", "json", "yml", "yaml", "png", "jpg", "css", "html", "svg", "get", "post", "put", "delete", "patch"}
+CODE_ENDINGS = {"js", "ts", "json", "yml", "yaml", "png", "jpg", "css", "html", "svg", "get", "post", "put", "delete", "patch"}
 
 HOME = re.compile(  # /home and /Users are exact (a web route /users/list is not a folder); Windows and WSL paths ignore case
     r"(?<![\w.-])(?:/home/|/Users/|(?i:/mnt/[a-z]/Users/|[A-Za-z]:\\{1,2}Users\\{1,2}))(?P<name>[A-Za-z_][\w.-]*)"
 )
 EMAIL = re.compile(r"(?<![\w.%+-])(?P<local>[A-Za-z0-9._%+-]+)@(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b")
 KEY = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{30,}|sk-proj-[A-Za-z0-9_-]{30,}"
-    r"|sk-[A-Za-z0-9]{40,}|[sr]k_live_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{30,}"
+    r"|sk-[A-Za-z0-9_-]{40,}|[sr]k_live_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|re_[A-Za-z0-9_]{24,}|vcp_[A-Za-z0-9]{20,}|npg_[A-Za-z0-9]{10,})\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-DATABASE = re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s:@/]+:(?P<password>[^\s@/]{3,})@", re.IGNORECASE)
-WORD = re.compile(r"[A-Za-z0-9]{3,}")
+DATABASE = re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|mariadb)(?:\+\w+)?://[^\s:@/]+:(?P<password>[^\s@/]{3,})@", re.IGNORECASE)
+TOKEN = re.compile(r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*")
 
 
 def made_up() -> set[str]:
@@ -57,6 +60,11 @@ def digest(word: str) -> str:
     return hashlib.sha256(word.lower().encode("utf-8")).hexdigest()
 
 
+def entry(name: str) -> str:
+    """The line for scripts/privacy_denied.txt: the hash and the length, so the name can be found inside a longer word."""
+    return f"{digest(name)}:{len(name)}"
+
+
 def denied() -> set[str]:
     if not DENIED.exists():
         return set()
@@ -64,12 +72,24 @@ def denied() -> set[str]:
     return {line for line in lines if line}
 
 
+def names_in(token: str, never: set[str] | frozenset[str]) -> bool:
+    """Whether a denied name is the token, a part of it, or embedded in it (a compound, or a longer word)."""
+    lengths = {int(e.split(":")[1]) for e in never if ":" in e}
+    hashes = {e.split(":")[0] for e in never}
+    low = token.lower()
+    for size in lengths:
+        for start in range(0, len(low) - size + 1):
+            if digest(low[start:start + size]) in hashes:
+                return True
+    return False
+
+
 def findings(text: str, allowed: set[str], never: frozenset[str] | set[str] = frozenset()) -> list[tuple[int, str, str]]:
     """(line, kind, value) for every private-looking value in ``text`` that is not made up."""
     found: list[tuple[int, str, str]] = []
     for number, line in enumerate(text.splitlines(), 1):
-        for word in WORD.finditer(line):
-            if never and digest(word.group(0)) in never:
+        for word in TOKEN.finditer(line):
+            if never and len(word.group(0)) <= 80 and names_in(word.group(0), never):
                 found.append((number, "a name on the denied list", word.group(0)))
         for m in HOME.finditer(line):
             name = m.group("name").lower()
@@ -87,7 +107,7 @@ def findings(text: str, allowed: set[str], never: frozenset[str] | set[str] = fr
             found.append((number, "an access key", m.group(0)[:8]))
         for m in DATABASE.finditer(line):
             password = m.group("password").lower()
-            if password not in PLACEHOLDER_PASSWORDS and not password.startswith(("$", "<", "{", "*", ".")):
+            if password not in PLACEHOLDER_PASSWORDS and not PLACEHOLDER_FORM.fullmatch(m.group("password")):
                 found.append((number, "a database address with a password", password[:2]))
     return found
 
@@ -99,7 +119,7 @@ def tracked_files(root: Path) -> list[str]:
 
 def main(argv: list[str], root: Path = ROOT) -> int:
     if "--hash" in argv:
-        print(digest(argv[argv.index("--hash") + 1]))
+        print(entry(argv[argv.index("--hash") + 1]))
         return 0
     show_values = "--values" in argv
     allowed, never = made_up(), denied()
