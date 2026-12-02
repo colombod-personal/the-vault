@@ -69,12 +69,12 @@ def test_base_url_comes_from_vercel_when_not_set(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     assert Settings().base_url == "http://localhost:8000"
     monkeypatch.setenv("VERCEL_ENV", "production")
-    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "the-vault-wintermute2.vercel.app")
-    monkeypatch.setenv("VERCEL_URL", "the-vault-abc123-wintermute2.vercel.app")
-    assert Settings().base_url == "https://the-vault-wintermute2.vercel.app"
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "the-vault-example-team.vercel.app")
+    monkeypatch.setenv("VERCEL_URL", "the-vault-abc123-example-team.vercel.app")
+    assert Settings().base_url == "https://the-vault-example-team.vercel.app"
     monkeypatch.setenv("VERCEL_ENV", "preview")
-    monkeypatch.setenv("VERCEL_BRANCH_URL", "the-vault-git-feature-wintermute2.vercel.app")
-    assert Settings().base_url == "https://the-vault-git-feature-wintermute2.vercel.app"
+    monkeypatch.setenv("VERCEL_BRANCH_URL", "the-vault-git-feature-example-team.vercel.app")
+    assert Settings().base_url == "https://the-vault-git-feature-example-team.vercel.app"
     monkeypatch.setenv("BASE_URL", "https://vault.example.com/")
     assert Settings().base_url == "https://vault.example.com"
 

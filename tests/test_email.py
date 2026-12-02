@@ -131,7 +131,7 @@ def test_the_default_sender_address_is_the_vaults():
 
 
 @pytest.mark.parametrize("address,masked", [
-    ("ann@example.com", "***@e***.com"), ("diego.colombo@d-mail.co.uk", "***@d***.uk"), ("x@localhost", "***@l***"),
+    ("ann@example.com", "***@e***.com"), ("ann.lee@dmail.example.uk", "***@d***.uk"), ("x@localhost", "***@l***"),
 ])
 def test_an_address_is_masked_to_its_first_domain_letter_and_its_ending(address, masked):
     assert mask_address(address) == masked

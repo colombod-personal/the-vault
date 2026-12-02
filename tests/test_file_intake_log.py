@@ -135,7 +135,7 @@ def test_the_hash_changes_when_the_tool_definition_changes(app, agent, bot, capl
 
 # ============================== never a value, bounded ========================================================================
 
-SECRETS = ["sig-9f2c71d4e0a5-SECRET-TOKEN", "jane.doe@example.com", "my_cards", "someone", "alien51", "Downloads", "secret-host.example"]
+SECRETS = ["sig-9f2c71d4e0a5-SECRET-TOKEN", "jane.doe@example.com", "my_cards", "someone", "testbox", "Downloads", "secret-host.example"]
 LONG = "x" * 5000 + "TAILMARK"
 
 
@@ -146,7 +146,7 @@ def test_hostile_values_never_reach_the_log_and_the_record_is_bounded(app, agent
     hostile = [
         {"file": f"https://secret-host.example/file-AbC?se=2026&sig={SECRETS[0]}"},  # a web address with a token in the query
         {"file": "C:\\Users\\someone\\Downloads\\my_cards.csv"},  # a local path
-        {"file": "/home/alien51/Downloads/my_cards.csv"},
+        {"file": "/home/testbox/Downloads/my_cards.csv"},
         {"file": LONG},  # a long string
         {"file": "line\x00one\x1b[31m\r\ntwo\x7f"},  # control characters
         {"file": {"download_url": f"https://secret-host.example/x?sig={SECRETS[0]}", "file_id": "file-" + LONG,
@@ -195,17 +195,17 @@ def test_hostile_headers_are_cut_to_a_date_and_product_tokens(app, agent, bot, c
 
 UA = [
     # a host name, a user name, an e-mail and a Windows path in comments: nothing but the product tokens survives
-    ("Mozilla/5.0 (Windows NT 10.0; ALIEN51-PC; dicol; jane.doe@example.com; C:\\Users\\dicol\\AppData) ChatGPT/1.2025.280 Electron/38.0",
+    ("Mozilla/5.0 (Windows NT 10.0; TESTBOX-PC; jsmith; jane.doe@example.com; C:\\Users\\jsmith\\AppData) ChatGPT/1.2025.280 Electron/38.0",
      "Mozilla/5.0 ChatGPT/1.2025.280 Electron/38.0"),
     ("openai-mcp/1.0 (+https://openai.com/bot; contact: jane.doe@example.com)", "openai-mcp/1.0"),
-    ("a/1 (nested (comment) with dicol) b/2", "other/1 other/2"),  # a product that is not on the list is "other"
-    ("a/1 (never closed C:\\Users\\dicol b/2", "other/1"),  # an unclosed comment runs to the end
-    ("a/1 stray) dicol b/2", "other/1 other/2"),
+    ("a/1 (nested (comment) with jsmith) b/2", "other/1 other/2"),  # a product that is not on the list is "other"
+    ("a/1 (never closed C:\\Users\\jsmith b/2", "other/1"),  # an unclosed comment runs to the end
+    ("a/1 stray) jsmith b/2", "other/1 other/2"),
     ("a/1 b/2 c/3 d/4 e/5 f/6", "other/1 other/2 other/3 other/4"),  # at most four tokens
     ("Client/1.0 (machine\\) secret-host.example/1.0)", "other/1.0"),  # an escaped parenthesis does not end a comment
     ("Downloads/2026.csv jane.doe.example/1", "other/1"),  # a path-like version is dropped, a host-like name is not kept
-    ("ALIEN51 dicol jane.doe@example.com C:\\Users\\dicol host.example.com/ /etc/passwd", "unknown"),  # no name/version token at all
-    ("dicol@alien51/1.0 C:\\Users\\dicol/1.0 name/ver /1.0 a/1\x00b ok/2", "other/2"),  # a token must be exactly name/version
+    ("TESTBOX jsmith jane.doe@example.com C:\\Users\\jsmith host.example.com/ /etc/passwd", "unknown"),  # no name/version token at all
+    ("jsmith@testbox/1.0 C:\\Users\\jsmith/1.0 name/ver /1.0 a/1\x00b ok/2", "other/2"),  # a token must be exactly name/version
     ("", "unknown"),
     (None, "unknown"),
 ]
@@ -224,11 +224,11 @@ def test_key_names_outside_the_fixed_list_are_other_whatever_they_look_like():
 def test_a_user_agent_with_a_machine_and_a_person_in_it_leaves_neither_in_the_log(app, agent, bot, caplog):
     caplog.set_level(logging.DEBUG)
     intake_with(app)
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; host=ALIEN51-PC; user=dicol; mail=jane.doe@example.com; C:\\Users\\dicol\\x) ChatGPT/1.0"
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; host=TESTBOX-PC; user=jsmith; mail=jane.doe@example.com; C:\\Users\\jsmith\\x) ChatGPT/1.0"
     post(bot, token_of(agent), {}, **{"User-Agent": ua})
     (event,) = calls(caplog)
     assert event["user_agent"] == "Mozilla/5.0 ChatGPT/1.0"
-    for word in ("ALIEN51", "dicol", "jane.doe", "example.com", "C:", "Windows"):
+    for word in ("TESTBOX", "jsmith", "jane.doe", "example.com", "C:", "Windows"):
         assert word not in "\n".join(raw_lines(caplog)), word
 
 
