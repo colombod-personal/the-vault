@@ -9,10 +9,14 @@ made-up test value, an access key, a database address with a real password.
 
 It prints the file, the line and the kind, never the value. A made-up address or user name that a test needs goes in
 ``scripts/privacy_made_up.txt``, one per line (``home:name`` for a folder name): adding to it is a decision a reviewer sees.
+A name that must never appear (a login, a machine, a team) is listed in ``scripts/privacy_denied.txt`` as its SHA-256, so the
+list names nobody: ``python scripts/check_privacy.py --hash <name>`` prints the line to add. A hash only hides a name from a
+casual reader; a short name can still be guessed from it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import sys
@@ -20,21 +24,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MADE_UP = Path(__file__).with_name("privacy_made_up.txt")
+DENIED = Path(__file__).with_name("privacy_denied.txt")
 # files that hold such values by design, or are not text anyone wrote
-SKIP = {"scripts/privacy_made_up.txt", "requirements-lock.txt", "package-lock.json", "web/package-lock.json"}
+SKIP = {"scripts/privacy_made_up.txt", "scripts/privacy_denied.txt", "requirements-lock.txt", "package-lock.json", "web/package-lock.json"}
 PLACEHOLDER_HOMES = {"user", "you", "name", "me", "x", "u", "runner", "someone", "example"}
 PLACEHOLDER_PASSWORDS = {"vault", "password", "pass", "secret", "changeme", "postgres", "test", "xxx", "user"}
 RESERVED = re.compile(r"(?:^|\.)(?:example(?:\.(?:com|org|net))?|test|invalid|localhost|local)$|^users\.noreply\.github\.com$")
 CODE_ENDINGS = {"md", "js", "ts", "py", "json", "yml", "yaml", "png", "jpg", "css", "html", "svg", "get", "post", "put", "delete", "patch"}
 
-HOME = re.compile(r"(?<![\w.-])(?:/home/|/Users/|[A-Za-z]:\\{1,2}Users\\{1,2})(?P<name>[A-Za-z_][\w.-]*)")
-EMAIL = re.compile(r"(?<![\w.%+\\-])(?P<local>[A-Za-z0-9._%+-]+)@(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b")
+HOME = re.compile(r"(?<![\w.-])(?:/home/|/Users/|/mnt/[a-z]/Users/|[A-Za-z]:\\{1,2}Users\\{1,2})(?P<name>[A-Za-z_][\w.-]*)", re.IGNORECASE)
+EMAIL = re.compile(r"(?<![\w.%+-])(?P<local>[A-Za-z0-9._%+-]+)@(?P<domain>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b")
 KEY = re.compile(
-    r"\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{30,}|sk-[A-Za-z0-9]{40,}"
-    r"|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|vcp_[A-Za-z0-9]{20,}|npg_[A-Za-z0-9]{10,})\b"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{30,}|sk-proj-[A-Za-z0-9_-]{30,}"
+    r"|sk-[A-Za-z0-9]{40,}|[sr]k_live_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|re_[A-Za-z0-9_]{24,}|vcp_[A-Za-z0-9]{20,}|npg_[A-Za-z0-9]{10,})\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-DATABASE = re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s:@/]+:(?P<password>[^\s@/]{4,})@")
+DATABASE = re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s:@/]+:(?P<password>[^\s@/]{3,})@", re.IGNORECASE)
+WORD = re.compile(r"[A-Za-z0-9]{3,}")
 
 
 def made_up() -> set[str]:
@@ -44,10 +51,24 @@ def made_up() -> set[str]:
     return {line for line in lines if line and not line.startswith("#")}
 
 
-def findings(text: str, allowed: set[str]) -> list[tuple[int, str, str]]:
+def digest(word: str) -> str:
+    return hashlib.sha256(word.lower().encode("utf-8")).hexdigest()
+
+
+def denied() -> set[str]:
+    if not DENIED.exists():
+        return set()
+    lines = (line.split("#")[0].strip().lower() for line in DENIED.read_text(encoding="utf-8").splitlines())
+    return {line for line in lines if line}
+
+
+def findings(text: str, allowed: set[str], never: frozenset[str] | set[str] = frozenset()) -> list[tuple[int, str, str]]:
     """(line, kind, value) for every private-looking value in ``text`` that is not made up."""
     found: list[tuple[int, str, str]] = []
     for number, line in enumerate(text.splitlines(), 1):
+        for word in WORD.finditer(line):
+            if never and digest(word.group(0)) in never:
+                found.append((number, "a name on the denied list", word.group(0)))
         for m in HOME.finditer(line):
             name = m.group("name").lower()
             if name not in PLACEHOLDER_HOMES and f"home:{name}" not in allowed:
@@ -75,14 +96,17 @@ def tracked_files(root: Path) -> list[str]:
 
 
 def main(argv: list[str], root: Path = ROOT) -> int:
+    if "--hash" in argv:
+        print(digest(argv[argv.index("--hash") + 1]))
+        return 0
     show_values = "--values" in argv
-    allowed = made_up()
+    allowed, never = made_up(), denied()
     problems = 0
     for name in tracked_files(root):
         data = (root / name).read_bytes()
         if b"\0" in data:
             continue
-        for number, kind, value in findings(data.decode("utf-8", errors="replace"), allowed):
+        for number, kind, value in findings(data.decode("utf-8", errors="replace"), allowed, never):
             problems += 1
             print(f"{name}:{number}: {kind}" + (f" ({value})" if show_values else ""))
     if problems:

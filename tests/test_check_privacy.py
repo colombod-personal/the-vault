@@ -74,3 +74,47 @@ def test_the_tracked_files_of_this_repository_are_clean():
     if subprocess.run(["git", "rev-parse", "--git-dir"], cwd=ROOT, capture_output=True).returncode != 0:
         pytest.skip("not a git checkout")
     assert privacy.main([]) == 0
+
+
+def test_other_shapes_of_the_same_values_are_found():
+    macos = "/".join(["", "Users", "zed", "x"])
+    wsl = "/".join(["", "mnt", "c", "Users", "zed", "x"])
+    upper = "/".join(["", "HOME", "zed", "x"])
+    lower_windows = "c:" + "\\" + "users" + "\\" + "zed"
+    for value in (macos, wsl, upper, lower_windows):
+        assert kinds(value) == ["a home folder with a user name"], value
+    # an address straight after an escaped line break, as in a Python or JSON string
+    assert kinds("print('a\\" + "n" + MAIL + "')") == ["an email address"]
+    assert kinds("'a\\" + "t" + MAIL + "'") == ["an email address"]
+
+
+@pytest.mark.parametrize("key", [
+    "gho_" + "Zq9" * 12, "ghs_" + "Zq9" * 12, "sk-proj-" + "Zq9" * 12, "sk_live_" + "Zq9" * 8, "re_" + "Zq9" * 10,
+    "AIza" + "Zq9" * 11 + "ab", "-----BEGIN " + "RSA PRIVATE KEY-----", "-----BEGIN " + "PRIVATE KEY-----",
+])
+def test_more_kinds_of_key_are_found(key):
+    assert kinds(f"token = {key}") == ["an access key"]
+
+
+@pytest.mark.parametrize("address", [
+    "POSTGRESQL://" + "app:" + "abc" + "@db.internal/app", "postgres://" + "app:" + "s3cr3t-pw" + "@db.internal/app",
+])
+def test_a_database_address_with_a_password_is_found_in_any_case_and_with_a_short_password(address):
+    assert kinds(address) == ["a database address with a password"]
+
+
+def test_a_denied_name_is_found_in_any_case_inside_a_longer_word_and_without_printing_it():
+    name = "zedbox" + "7"
+    never = {privacy.digest(name)}
+    for text in (name, name.upper(), f"deploy to {name}-team", f"{name}.example.org", f"x_{name}"):
+        found = privacy.findings(text, set(), never)
+        assert [kind for _, kind, _ in found] == ["a name on the denied list"], text
+    assert privacy.findings("a different box", set(), never) == []
+
+
+def test_the_denied_list_holds_only_hashes_and_hashing_matches_the_check(capsys):
+    lines = [line.split("#")[0].strip() for line in privacy.DENIED.read_text(encoding="utf-8").splitlines()]
+    hashes = [line for line in lines if line]
+    assert hashes and all(len(h) == 64 and set(h) <= set("0123456789abcdef") for h in hashes)
+    assert privacy.main(["--hash", "Probe"]) == 0
+    assert capsys.readouterr().out.strip() == privacy.digest("probe") == privacy.digest("PROBE")

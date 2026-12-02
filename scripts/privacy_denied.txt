@@ -1,0 +1,5 @@
+# SHA-256 of lower-case names that must never appear in a tracked file (a login, a machine, a team). One hash per line.
+# Add one with: python scripts/check_privacy.py --hash <name>. A hash hides a name only from a casual reader.
+edc840e00330e35a00812af4a71eb3db8ca16992f0c25d84c54969df566801c4
+8adb4330b63b51c3546b9b13f90a7a51fd1f258546d223a3e899f88f64db4ccf
+3ea94c89313df675b67b72ee555ecef9df99b02f47312640f13ac9b5203c813b
