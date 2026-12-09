@@ -53,7 +53,7 @@ log them first (a one-line change, for the build bead). Claude Code, Cursor and 
 
 | Host | Protocol revision | Skills over MCP | Events | MCP Apps (`ui://`) |
 |---|---|---|---|---|
-| ChatGPT | Accepts `initialize` on Streamable HTTP **or** 2026-07-28 ([MCP events](https://developers.openai.com/plugins/build/mcp-events)); its server page names only 2025-06-18 | Matrix: "Partial": skills are imported **once, as a snapshot, when the plugin is submitted** ("Scan Tools"); ChatGPT and Codex "do not fetch these files from your MCP server at runtime" (search snippet of [the MCP server page](https://developers.openai.com/plugins/build/mcp-server); the section itself could not be fetched); one community report of the import not working is unresolved | **Webhook only**, and per the OpenAI page limited to Work chats and workspace-controlled plugins (found by the independent review; not re-read here); no poll, push, `gap`, `terminated`; needs `events/list`, `events/subscribe`, `events/unsubscribe`; "implements the draft Events spec" | Yes, in the Vault's own log and checks (`docs/mcp-apps.md`, 2026-10-08/09) |
+| ChatGPT | Accepts `initialize` on Streamable HTTP **or** 2026-07-28 ([MCP events](https://developers.openai.com/plugins/build/mcp-events)); its server page names only 2025-06-18 | Matrix: "Partial": skills are imported **once, as a snapshot, when the plugin is submitted** ("Scan Tools"); ChatGPT and Codex "do not fetch these files from your MCP server at runtime" (search snippet of [the MCP server page](https://developers.openai.com/plugins/build/mcp-server); the section itself could not be fetched); one community report of the import not working is unresolved | **Webhook only**, and **reported, unconfirmed** to be limited to Work chats and workspace-controlled plugins (the independent review read this on the OpenAI page; this spike did not re-read it); no poll, push, `gap`, `terminated`; needs `events/list`, `events/subscribe`, `events/unsubscribe`; "implements the draft Events spec" | Yes, in the Vault's own log and checks (`docs/mcp-apps.md`, 2026-10-08/09) |
 | Claude Code | v2 runtime adds 2026-07-28 and falls back to v1 ([docs](https://code.claude.com/docs/en/mcp)) | **Yes, public beta**, "Use skills from MCP servers" in the same page (matrix: Skills, Tasks, no Apps) (v2.1.331+, a recent model; 100 skills per server, 100 KB per text file, 400 KB per skill; an admin must enable it on Team and Enterprise; not in cloud sessions, `claude -p`, the Agent SDK or GitHub Actions). Also in the Desktop app's Code tab, **not** for connectors or `claude_desktop_config.json` servers | Not mentioned | `_meta.ui` views mentioned |
 | claude.ai | "Rolling out soon" ([post](https://claude.com/blog/bringing-mcp-2026-07-28-to-claude)); no per-surface detail | Matrix (Claude web): Skills | Matrix: not listed | Yes, in the Vault's own log (`docs/mcp-apps.md`) and the matrix |
 | Cursor | 2025-11-25 and older, still opens with `initialize`; staff 2026-09-25: "No timeline at the moment", and still no update on 2026-11-17 ([forum](https://forum.cursor.com/t/mcp-client-cannot-connect-to-modern-only-2026-07-28-streamable-http-servers-legacy-initialize-rejected/172536)) | Matrix: not listed | Matrix: not listed | Matrix: Apps |
@@ -61,7 +61,7 @@ log them first (a one-line change, for the build bead). Claude Code, Cursor and 
 | Codex | Not documented; the log lines do not carry it | Not documented | Not documented | **No**: not advertised in all 15 connections of 2026-12-02 to 12-09 |
 
 Two things follow. A modern-only server would lock out Cursor today. And among the big hosts the only confirmed events path is
-ChatGPT, by webhook and only in Work chats and workspace-controlled plugins; smaller clients list poll or push.
+ChatGPT, by webhook (reported, unconfirmed: only in Work chats and workspace-controlled plugins); smaller clients list poll or push.
 
 ## 3. Can the 8 SKILL.md files be served unchanged?
 
@@ -101,7 +101,7 @@ and mcp protocol are modernised, but not to push for things we do not need, reme
 
 | Candidate event | Data exists today | Why not now |
 |---|---|---|
-| A legality or ban change | `legality_changes` | No host of the big ones polls; ChatGPT takes webhooks only, in Work chats; no player has asked |
+| A legality or ban change | `legality_changes` | No host of the big ones polls; ChatGPT takes webhooks only (reported limited to Work chats); no player has asked |
 | Price movement on owned cards | `price_snapshots` (daily, per owned printing) | Same, plus a new threshold and per-person ranking to design |
 | An import finished | `imports` | Mostly the person's own action |
 | A new set | catalog sets | Same as the first row |
@@ -146,11 +146,14 @@ plugins for chatgpt and claude for example, can they discover and get the skills
 | Codex | Used; same 512-character advice ([docs](https://learn.chatgpt.com/docs/extend/mcp.md?surface=cli)) | Not confirmed | Not confirmed | Same snapshot note; not confirmed | Agents are standalone TOML files; plugin shipping not stated |
 | claude.ai chat, Claude Desktop chat | Not confirmed | An older support article snippet says prompts and resources are supported; how they show was not confirmed | Same snippet | Matrix: Claude (web) lists Skills, Claude Desktop does not; how claude.ai surfaces them was not confirmed; Claude Code docs exclude connectors in Desktop | Not confirmed |
 
-**A finding the owner did not ask for but which matters here.** The rule that every tool that changes data returns a preview and
-runs only after the person's yes sits at about character 9,060 of 10,257, and the provenance rule at about 4,050. Claude Code
-reads the first 4,096 characters and ChatGPT's own advice is the first 512. Whatever the plugin vendors, a host reading the
-connector alone may never see the preview rule. Reordering `instructions` so the data-changing and grounding rules come first, and
-keeping the whole under 4,096 characters, is a small change with no new surface; it helps every host without any plugin.
+**A finding the owner did not ask for but which matters here.** `instructions` is 10,257 characters; Claude Code reads the first
+4,096 and ChatGPT's own advice is the first 512. The rules for destructive actions come early and are inside Claude Code's window
+(reset the collection: a confirmation first, at about character 1,930; sign out: confirm only after a yes, at about 2,770). But
+the general rule, "tools that change something first return a preview: show it, and run the change only once the person has said
+yes" sits at about character 9,890 (the import-specific preview at about 9,060), and the provenance rule at about 4,050. So the
+general preview rule is outside Claude Code's window and far outside ChatGPT's 512. Whatever the plugin vendors, a host reading the
+connector alone may not see it. Reordering `instructions` so the general data-changing and grounding rules come first, and keeping
+the whole under 4,096 characters, is a small change with no new surface; it helps every host without any plugin.
 
 ### Per skill: served by MCP alone, what is lost, what stays vendored
 
@@ -171,6 +174,10 @@ The test `tests/test_capabilities.py` checks that each prompt names the same too
 the skill's other rules, so "the prompt is equivalent to the skill" is not shown**, only "the flow's tools match".
 
 ### Per agent: can MCP alone replace it?
+
+The plugin's agents (`plugins/the-vault/agents/`) are a **separate build** of `agents/*.md`: the generator writes an explicit `tools:` list of
+`mcp__plugin_the-vault_the-vault__<tool>` names into each, where the source files carry a `vault-tools:` list. That list is what a
+brief served over MCP cannot enforce.
 
 No host is confirmed to take a **subagent definition** from MCP: the skills extension carries skills, not agents, and Claude Code
 runs plugin agents only from a plugin. All 14 are, however, **served as briefs** by `expert_brief` (and the council panel by
@@ -193,10 +200,10 @@ runs plugin agents only from a plugin. All 14 are, however, **served as briefs**
 ### Checks only the owner's apps can settle (one request through the Chief of Staff, one session at a time)
 
 1. **claude.ai chat, Claude Desktop chat and ChatGPT, connector only (no plugin), fresh chat:** ask "save this deck from <link>" and
-   "delete my deck". Does the assistant show a preview and wait for a yes? (Tests whether the late rule is honoured.) Then open
+   "delete my deck". Does the assistant show a preview and wait for a yes? (Tests whether the general preview rule, at about character 9,890, is honoured by a host that does not read that far.) Then open
    the prompt picker: are the 10 Vault prompts listed?
 2. **Claude Code 2.1.331 or later, MCP skills on, connector only**, after a prototype serves `skill://`: do the 8 skills appear as
-   `/vault:<skill>`, and does a rules question trigger `rules-judge` by itself?
+   `/<server>:<skill>` (Claude Code prefixes connector and plugin servers, for example `claude_ai_Docs:pdf`; read the real prefix), and does a rules question trigger `rules-judge` by itself?
 3. **ChatGPT "Scan Tools" on a prototype:** are the 8 skills imported, and does a fresh chat use them?
 4. **Codex:** do `prompts` or `resources` appear?
 
@@ -208,8 +215,10 @@ The owner's aim: modernise the protocol and the extensions, "but not to push for
 2. **Move the endpoint to also speak 2026-07-28** (dual-era: `server/discover`, header checks, `_meta` capabilities; `initialize`
    and the signed session id stay for older hosts). Log the protocol revision and the extensions each client advertises on
    `initialize`/`server/discover`, so the next spike reads facts instead of searching. The owner asked for this modernisation.
-3. **Serve the 8 skills under the skills extension** (shown to work unchanged), plugin kept as the fallback until checks 2 and 3
-   above pass; then shrink the plugin.
+3. **Serve the 8 skills under the skills extension**, only after step 2 (the extension needs the 2026-07-28 request shape) and after
+   owner-app check 2 (Claude Code, MCP skills, a prototype) passes. It benefits Claude Code only until check 3 (ChatGPT "Scan Tools"
+   import, unverified) passes. The 8 files are shown to work unchanged; the plugin stays as the fallback until the checks pass,
+   then it shrinks.
 4. **Events and webhooks: do not build** (section 4), with the three-part trigger that revives them.
 
 The impact decision (N/8 live features) belongs to the build bead; steps 1 and 3 add; step 2 touches the MCP endpoint only.
