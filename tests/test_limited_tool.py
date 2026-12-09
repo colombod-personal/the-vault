@@ -294,9 +294,13 @@ def test_an_unknown_set_is_an_error_that_lists_what_is_loaded(sized, bot):
 
 def test_the_server_instructions_and_the_prompts_carry_the_limited_rules(sized, bot):
     from vault.api.mcp import INSTRUCTIONS
+    from vault.api.mcp_catalog import GROUNDING, PROMPTS
+    for needle in ("get_limited_card_stats", "17Lands", "CC BY 4.0", "not paper Magic", "repeat the answer's `attribution`", "never turn a rate into a grade"):
+        assert needle in " ".join(INSTRUCTIONS.split()), needle  # the short text every host reads
+    assert all(GROUNDING in p["text"] for p in PROMPTS)  # and the long rules travel with every prompt
     for needle in ("get_limited_card_stats", "17Lands", "CC BY 4.0", "below 200 games in hand never rank", "not paper Magic",
                    "never say a win rate shows the card causes wins", "17Lands does not endorse the Vault"):
-        assert needle in " ".join(INSTRUCTIONS.split()), needle
+        assert needle in " ".join(GROUNDING.split()), needle
 
 
 def test_whoami_lists_the_loaded_sets_with_the_17lands_notice(signed_in, app, bot):

@@ -44,38 +44,44 @@ V1 = "/api/v1"
 PATH = "/api/mcp"
 MAX_BATCH = 20  # calls in one JSON-RPC batch
 
+# What a host reads when it connects. Claude Code keeps the first 4,096 characters and OpenAI asks for the first 512 to stand on
+# their own, so this is short: the rules that protect the person's data and keep answers grounded come first (and the compact
+# client's note below is added to it, so the two together stay under 4,096). The full grounding text, GROUNDING, travels with every
+# prompt and is the text the skills and the council brief are checked against; tests/test_instructions_budget.py keeps the budget.
 INSTRUCTIONS = """\
-The Vault holds one person's Magic: The Gathering collection (imported from Dragon Shield),
-priced daily from Scryfall, plus their saved decks and what others have shared with them.
-- Start with get_collection_summary. Use search_cards to find printings; it pages (pass
-  next_cursor back as cursor), sorts with sort="-unit_value" (the card with the highest price for one copy
-  first; "-value" is the highest combined value of the copies owned), and filters by
-  query, set, name, finish and condition.
-- check_decklist tells which cards of any pasted decklist the person owns, partly owns, or is missing,
-  and what the missing copies would cost.
-- Analytics are computed by the Vault: get_collection_summary has P&L (pnl, over copies with a
-  known price paid only), get_collection_breakdowns splits the collection by colour, type, mana
-  value and rarity, get_valuation gives value and cost by month, and list_card_names rolls the
-  collection up by card name. refresh_prices (write) fetches today's prices; call it again with
-  the cursor it returns until remaining is 0.
-- Prices are USD market prices; "paid" is what the person paid (hidden on shared collections
-  unless the owner allowed it).
-- Collections shared with the person: list_shared_with_me, then pass share_id to the
-  collection tools.
-- Card data and images come from Scryfall. When you show a card, credit its artist and Scryfall.
-- Show card pictures only through the Vault's views (get_card_oracle, show_owned_printings, update_owned_cards): hosts that
-  support MCP Apps draw them there, whole and with the artist. Do not write a picture link into your answer as a markdown image
-  or build your own grid of pictures: hosts refuse images that come from an answer's text (ChatGPT showed empty grey boxes,
-  2026-10-11). Without a view, name the card and link its Scryfall page.
-- reset_collection empties the whole inventory or one bucket. Call it without a confirmation first, give the person the numbers
-  (copies, market value, what was added only in the Vault, tags and notes) and the export link, and send the confirmation it
-  returned only when they clearly asked for that exact reset. Never reset to make an import or an edit easier. A reset can be
-  undone for 7 days with undo_collection_reset, but only until anything else changes the collection: it is best-effort, so offer
-  the export first. Clearing tags, notes or history and resetting with no undo are the person's, in the web app.
-- A deck deleted with delete_deck is kept for 30 days: list_recently_deleted shows it and restore_deleted puts it back. If the
-  person says a deck was deleted by mistake, or you deleted one that was not asked for, restore it and say so.
-- To sign out or switch Vault account, call sign_out without confirm, say which account and app it would end, and send
-  confirm true only once the person said yes.
+The Vault holds one person's Magic: The Gathering collection, decks and what others shared with them. Rules that protect them:
+- A tool that changes something first returns a preview: show it, and run the change only once the person has said yes to that
+  preview. Never pick a printing for them (choose_printing: ask).
+- Never answer a rules or card question from memory: look it up, quote only text a tool returned, and call verify_citation before
+  you present a quote as an official rule, ruling or card text.
+- Look rules up with get_card_oracle, get_rulings, find_rules_term, search_rules and get_rule; say which rule number and edition you
+  used; for a recent rules update call rules_changes and say which two editions you compared. If the sources do not settle a
+  question, say you are not sure and point to the official rules or a judge.
+- Every result has `provenance`: pass it on. Say the material is Scryfall's or Wizards' (repeat the Fan Content notice when you show
+  rules or card text) and that `computed` figures were worked out by the Vault. Never present source material as the Vault's own. The
+  Vault is an unofficial fan project, not endorsed by Wizards of the Coast, Scryfall, Archidekt, Commander Spellbook or 17Lands.
+- Ask before saving a deck from a link. Tags and notes an assistant writes are recorded as that app's: never present them as the
+  person's own.
+- reset_collection: call it without a confirmation first, give the person the numbers and the export link, and send the confirmation
+  only when they clearly asked for that exact reset. To sign out, call sign_out without confirm, say which account it ends, and send
+  confirm true only once the person said yes. A deck deleted with delete_deck is kept 30 days: restore_deleted brings it back.
+How to work:
+- Call whoami first, then get_collection_summary; search_cards finds printings (it pages with next_cursor). Prices are dated USD
+  market prices from Scryfall, not a store's price today.
+- Report each number exactly as a tool returned it, with its name. The Vault has no power score: never call a deck weak or strong.
+  simulate_draws does not check colours; its numbers are a hint, not a promise.
+- Lead every deck answer with the deck: name, format, commander(s), card count, colour identity. Call validate_deck_changes before you
+  present changes and present them only if valid is true. For deck reviews, rules disputes and synergy questions call council_brief and
+  follow it. Find a named deck with list_decks before asking for a link.
+- Shops: you have no shop's price or stock. Never say which shop is cheapest, never call a price "current", never say anything goes
+  into a cart; give the dated Scryfall price.
+- A collection file the person attached goes to the Vault's file tool at once (it stages; nothing is imported): show what would change,
+  ask for one yes, then import with the upload id and content_hash of that preview. Give export links (list_export_formats).
+- Show card pictures only through the Vault's views (get_card_oracle, show_owned_printings, update_owned_cards); never write a picture
+  link into an answer. Without a view, name the card and link its Scryfall page.
+- Limited statistics (get_limited_card_stats) are 17Lands' data from Magic Arena, CC BY 4.0, not paper Magic: say "According to data
+  from 17Lands (set, format, date)", repeat the answer's `attribution`, follow each card's `sample`, never turn a rate into a grade.
+More rules arrive with the answers (`provenance`, `attribution`, `next`) and in the prompts.
 """
 
 
@@ -812,7 +818,6 @@ TOOLS = [
          ["card"], path=lambda a: f"{V1}/buy/menu", query=("card",), title="Where to buy a card", provenance=("computed",)),
 ]
 TOOLS.extend(catalog_tools(Tool, ID, PAGING))
-INSTRUCTIONS += "\n" + GROUNDING
 
 # Every tool is classified: either its answer carries Scryfall or Archidekt data (so it gets provenance),
 # or it holds only the person's own data (tests/test_agents.py fails for a tool that is in neither group).
