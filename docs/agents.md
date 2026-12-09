@@ -148,7 +148,11 @@ tool's schema first, with the API's limits (decklists up to 50,000 characters, i
 identifiers); a failed check is a JSON-RPC error (`-32602`), and an API error is the tool
 result with `isError`. Pages include a `next_cursor`, and
 answers come as `structuredContent` plus the same JSON as text. The server's `instructions`
-tell the agent how to start, and remind it to credit artists and Scryfall.
+are short on purpose (about 3,500 characters; `tests/test_instructions_budget.py`): Claude Code keeps the first 4,096 characters of them
+(2,048 before v2.1.296) and OpenAI asks for the first 512 to stand on their own. The first 512 hold the two rules that protect the person: a tool
+that changes something returns a preview and runs only after the person's yes, and rules and card text are looked up, quoted only from a tool's
+answer and checked with `verify_citation`. The rest of the first 4,096 holds provenance and attribution, the reset, sign-out and delete rules, the
+deck, shop, file and picture rules and the 17Lands credit; a compact client's note is added and the total stays under 4,096.
 
 When the Vault cannot answer *right now*, the tool result says when to come back: a `429` (rate limit) or `503` (busy, the database
 or Wizards or Archidekt not reachable) result has `status`, a `detail` with "Try again in N seconds" and `retry_after_seconds`; any
@@ -203,7 +207,8 @@ Nothing is dumped: a tool returns the card, rule or deck asked about, capped.
 Prompts (`prompts/list`, `prompts/get`): `vault_start` (a read-only first tour from the person's own data, no arguments), `rules_judge`, `explain_interaction`, `upgrade_deck`,
 `shopping_help`, `council_review`, `evaluate_deck`, `import_collection`, `organise_collection`, `reset_or_undo`. Each prompt for a common job carries the steps of the
 matching flow in the skills (`## Flow: ...`, `docs/skills.md`), for hosts without skills; `tests/test_capabilities.py` checks they name the same tools.
-The prompts that can change data preview first and change nothing until the person says yes. The server's `instructions` and every prompt carry the grounding rules: look things up,
+The prompts that can change data preview first and change nothing until the person says yes. The server's `instructions` carry the short form of the grounding rules and every prompt carries the full text (`GROUNDING` in
+`vault/api/mcp_catalog.py`, the text the skills and the council brief are checked against): look things up,
 quote only verified text, repeat provenance, never present source material as the Vault's own.
 
 Access: the catalog tools need a token like the rest; there is no anonymous access (an anonymous card-data API would

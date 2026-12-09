@@ -134,7 +134,9 @@ def test_a_misspelled_card_gets_suggestions_through_mcp_too(agent, bot):
 def test_the_grounding_rules_reach_the_agent_in_the_instructions_and_prompts(agent, bot):
     read = make_token(agent)
     init = rpc(bot, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}, read).json()["result"]
-    assert GROUNDING in init["instructions"] and "Never answer a rules or card question from memory" in init["instructions"]
+    # the instructions are the short text (tests/test_instructions_budget.py); the full grounding text travels with every prompt
+    assert "Never answer a rules or card question from memory" in init["instructions"] and GROUNDING not in init["instructions"]
+    assert all(GROUNDING in p["text"] for p in PROMPTS)
     assert init["capabilities"]["prompts"] == {"listChanged": False}
     listed = rpc(bot, "prompts/list", token=read).json()["result"]["prompts"]
     assert {p["name"] for p in listed} == {p["name"] for p in PROMPTS} and "text" not in listed[0]
@@ -385,9 +387,9 @@ def test_every_rule_that_left_a_description_lives_in_the_instructions_or_a_skill
     root = Path(__file__).parent.parent
     flat = lambda text: " ".join(text.split())  # noqa: E731
     for rule, where, phrase in MOVED_RULES:
-        text = mcp.INSTRUCTIONS if where == "GROUNDING" else (root / where).read_text(encoding="utf-8")
+        text = GROUNDING if where == "GROUNDING" else (root / where).read_text(encoding="utf-8")
         assert flat(phrase) in flat(text), (rule, where, phrase)
-    assert GROUNDING in mcp.INSTRUCTIONS  # the server instructions every host reads at initialize
+    assert all(GROUNDING in p["text"] for p in PROMPTS)  # the full grounding text every prompt carries; the instructions are its short form
 
 
 def test_a_read_only_grant_lists_every_read_tool_the_skills_name(agent, bot):

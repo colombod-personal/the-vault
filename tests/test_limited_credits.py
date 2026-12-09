@@ -75,12 +75,16 @@ def test_the_skills_the_limited_expert_and_the_plugin_copies_carry_the_credit_an
 
 
 def test_the_server_instructions_and_the_prompts_name_the_credit_and_the_limits():
-    from vault.api.mcp_catalog import PROMPTS
+    from vault.api.mcp_catalog import GROUNDING, PROMPTS
 
-    text = " ".join(mcp.INSTRUCTIONS.split())
+    text = " ".join(mcp.INSTRUCTIONS.split())  # the short text every host reads at connect (tests/test_instructions_budget.py)
+    for piece in ("According to data from 17Lands (set, format, date)", "repeat the answer's `attribution`", "CC BY 4.0",
+                  "never turn a rate into a grade", "not endorsed by Wizards of the Coast, Scryfall, Archidekt, Commander Spellbook or 17Lands"):
+        assert piece in text, piece
+    long_text = " ".join(GROUNDING.split())  # the full text that travels with every prompt
     for piece in ("According to data from 17Lands (set, format, date)", "repeat the answer's `attribution`", "CC BY 4.0",
                   "does not endorse the Vault", "Never turn a rate into a grade"):
-        assert piece in text, piece
+        assert piece in long_text, piece
     assert all("17Lands" in " ".join(p["text"].split()) for p in PROMPTS)  # every prompt ends with the grounding rules
 
 
