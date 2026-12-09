@@ -29,9 +29,22 @@ stays as it is. The existing `initialize` log line and the signed session id sta
 ## 2. Which real hosts speak it, and advertise skills, events or apps
 
 The [client matrix](https://modelcontextprotocol.io/extensions/client-matrix) rendered with its check-mark cells empty, so a blank
-below means **not confirmed, not "unsupported"**. **The production log was not read for this spike** (the Vercel CLI is not
-installed on the working machine, and installing an unpinned package to use the stored login was not done). The only log
-observations are those already in `docs/mcp-apps.md`.
+below means **not confirmed, not "unsupported"**.
+
+**What the production log shows** (read-only, `vercel logs --environment production --since 7d`, 2026-12-09; 2,652 rows from
+2026-12-02 16:18 to 2026-12-09 15:29 UTC, under the 5,000-row limit so nothing was cut off; counted by this spike and by a second
+session, with the same result):
+
+| Client in the `MCP initialize from` line | Connections | Apps extension |
+|---|---|---|
+| `codex-mcp-client` 0.171.0, 0.173.0, 0.174.0 (alpha builds) | 15 | not advertised (all 15; each also got the compact tool list) |
+| `mcp` 0.1.0 (a generic client) | 4 | not advertised |
+
+What this window **cannot** show: claude.ai and ChatGPT did not connect at all in these 7 days, so the only record of them is the
+older lines in `docs/mcp-apps.md` (October: claude.ai, 25 lines; ChatGPT `openai-mcp/1.0.0`, advertised the Apps extension). The
+log line records only the client name, version and the Apps extension; **it does not record the protocol revision, nor whether a
+client advertises the skills or events extensions**, so those columns cannot be read from this log. To learn them the server would
+log them first (a one-line change, for the build bead). Claude Code, Cursor and Copilot do not appear in the window.
 
 | Host | Protocol revision | Skills over MCP | Events | MCP Apps (`ui://`) |
 |---|---|---|---|---|
@@ -40,7 +53,7 @@ observations are those already in `docs/mcp-apps.md`.
 | claude.ai | "Rolling out soon" ([post](https://claude.com/blog/bringing-mcp-2026-07-28-to-claude)); no per-surface detail | Not confirmed | Not confirmed | Yes, in the Vault's own log (`docs/mcp-apps.md`) |
 | Cursor | 2025-11-25 and older, still opens with `initialize`; staff 2026-09-25: "No timeline at the moment" ([forum](https://forum.cursor.com/t/mcp-client-cannot-connect-to-modern-only-2026-07-28-streamable-http-servers-legacy-initialize-rejected/172536)) | Not confirmed | Not confirmed | Not confirmed |
 | GitHub Copilot (VS Code) | Not confirmed | VS Code 1.147+ loads `skill://` skills from MCP servers, setting `chat.agentHost.mcpSkills.enabled` ([post](https://techcommunity.microsoft.com/blog/azuredevcommunityblog/skills-over-mcp-are-now-available-in-vs-code/4574580), 2026-11-18) | Not confirmed | A search snippet of a GitHub changelog says yes; the page was not fetched |
-| Codex | Not documented | Not documented | Not documented | Not documented |
+| Codex | Not documented; the log lines do not carry it | Not documented | Not documented | **No**: not advertised in all 15 connections of 2026-12-02 to 12-09 |
 
 Two things follow. A modern-only server would lock out Cursor today. And the only host with a **confirmed** events path is
 ChatGPT, by webhook; no host was confirmed to call `events/poll`.
@@ -129,7 +142,7 @@ until the owner says yes; build skills and the dual-era step, and poll, and re-c
 
 ## 7. Not settled by this spike
 
-- The production log was not read: per-host `initialize` lines for 2026-07-28 attempts, skills and events advertising are unknown.
+- The production log was read for one 7-day window only (section 2): claude.ai and ChatGPT did not connect in it, and the log line does not record the protocol revision or the skills and events extensions, so those are unknown for every host.
 - Host cells marked "not confirmed" above; the extension client matrix did not render its check marks.
 - The rest of SEP-3415 (the last 41k characters) and agentskills.io's naming rules.
 - The real hosts have not been tried against a prototype; that needs the owner's apps (a real-app row, `vault-wxy.7`).
