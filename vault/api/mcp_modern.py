@@ -61,8 +61,8 @@ def is_modern(msg: object, headers) -> bool:
     if msg.get("method") == "server/discover":
         return True  # a method of this era only
     meta = _meta(msg)
-    if isinstance(meta, dict) and any(isinstance(k, str) and k.startswith("io.modelcontextprotocol/") for k in meta):
-        return True
+    if isinstance(meta, dict) and META_VERSION in meta:  # only this key makes a body modern: other io.modelcontextprotocol/ keys
+        return True  # (such as related-task, 2025-11-25) are older clients' own
     header = headers.get("mcp-protocol-version")
     return bool(header and DATE.fullmatch(header) and header >= VERSION)  # an older client's header is an older date
 
@@ -80,7 +80,11 @@ def _decode(value: str) -> str:
 def validate(msg: dict, headers) -> Modern:
     """The request's ``_meta`` and headers, or a ``Refusal`` with the status and code the revision names."""
     meta = _meta(msg)
-    if not isinstance(meta, dict) or not any(isinstance(k, str) and k.startswith("io.modelcontextprotocol/") for k in meta):
+    if not isinstance(meta, dict):
+        meta = {}
+    if META_VERSION not in meta:
+        if msg.get("method") == "server/discover" or META_CAPS in meta or META_CLIENT in meta:
+            raise Refusal(400, -32602, f"Invalid params: _meta must carry {META_VERSION} (a string) and {META_CAPS} (an object)")
         raise Refusal(400, -32020, "Header mismatch: the headers name a protocol version of this revision but the request carries no "
                                    f"{META_VERSION} in its _meta")
     version, caps = meta.get(META_VERSION), meta.get(META_CAPS)

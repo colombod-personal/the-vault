@@ -213,3 +213,14 @@ def test_the_log_line_is_bounded_and_carries_no_control_characters(host, caplog)
     host.modern("server/discover", name="x\nINJECTED", capabilities={"extensions": {f"e{i}\r\n" + "z" * 200: {} for i in range(20)}})
     lines = [r.getMessage() for r in caplog.records if "MCP discover from" in r.getMessage()]
     assert len(lines) == 1 and "\n" not in lines[0] and "\r" not in lines[0] and len(lines[0]) < 500
+
+
+@pytest.mark.parametrize("method,params", [("tools/list", {}), ("tools/call", {"name": "whoami", "arguments": {}})])
+def test_a_legacy_request_with_another_modelcontextprotocol_meta_key_is_still_a_legacy_request(host, method, params):
+    """2025-11-25 clients put ``io.modelcontextprotocol/related-task`` in ``_meta``: only the version key makes a request modern."""
+    host.initialize(APPS_CAPABILITIES)
+    plain = host.mcp(method, params)
+    tagged = host.mcp(method, {**params, "_meta": {"io.modelcontextprotocol/related-task": {"taskId": "t1"}, "progressToken": 1}})
+    assert tagged.status_code == 200 and "resultType" not in tagged.json()["result"]
+    assert tagged.json()["result"].keys() == plain.json()["result"].keys()
+    assert views_of({t["name"]: t for t in tagged.json()["result"]["tools"]}) == VIEW_TOOLS if method == "tools/list" else True

@@ -37,7 +37,7 @@ show the tool's normal text answer, which has the same information.
   `=?base64?...?=`). The era is told by the body (modern `_meta`, or `server/discover`), never by one header; `initialize`, a request
   with no modern `_meta` and a batch are served as before. A header that disagrees with the body is `400` `-32020`; an unknown
   version `400` `-32022` with the supported list; an unknown method `404` `-32601`. Results carry `resultType`, and the lists
-  `ttlMs` (60 s) and `cacheScope` `private`. **Which hosts are offered the views does not change**: in the modern era the same
+  `ttlMs` (60 s) and `cacheScope` `private`. Only `io.modelcontextprotocol/protocolVersion` in `_meta` (or `server/discover`) makes a body modern; other `io.modelcontextprotocol/` keys (such as `related-task`) stay legacy. `supportedVersions` and the `-32022` `supported` list include the legacy versions, but a per-request (modern) call naming one of them gets `-32022` again: those versions are spoken with `initialize`. **Which hosts are offered the views does not change**: in the modern era the same
   rule reads the capabilities of the request instead of the signed id. `initialize`, `server/discover` and `tools/list` (modern) log
   `MCP <method> from <client>/<version>: protocol <revision>, extensions <names>`. Not built: events, webhooks, tasks, skills (vault-4q3.3).
 - **Enforcement is on by default** (#50, #51; `MCP_APPS_REQUIRE_CAPABILITY=0` turns it off). It was switched on once the
