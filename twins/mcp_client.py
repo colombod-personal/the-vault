@@ -46,6 +46,18 @@ JWT_BEARER = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 # payloads of claude.ai and ChatGPT have not been captured yet: the server logs them, docs/mcp-apps.md says how to read the log).
 APPS_CAPABILITIES = {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}}
 SESSION_HEADER = "Mcp-Session-Id"
+MODERN = "2026-07-28"  # the revision with no handshake: version, client and capabilities on every request (docs/mcp-apps.md, two eras)
+# Whose Mcp-Name header carries the request's own name or address (Streamable HTTP, 2026-07-28, "Standard Request Headers").
+NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+
+
+def mcp_name_header(value: str) -> str:
+    """A name as a client puts it in ``Mcp-Name``: as it is when it is plain visible ASCII, otherwise (or when it looks like the
+    sentinel itself) as ``=?base64?<UTF-8 in base64>?=`` (spec: "Value Encoding")."""
+    plain = value.isascii() and value == value.strip() and all(0x20 <= ord(c) <= 0x7E for c in value)
+    if plain and not (value.startswith("=?base64?") and value.endswith("?=")):
+        return value
+    return f"=?base64?{base64.b64encode(value.encode()).decode()}?="
 # What ChatGPT's safety check flagged on 2026-10-06 (#221): a tool description that tells the approver when to approve.
 STEERING = re.compile(r"only after|after (the person|they) say|said yes|say yes|ask the person|call again with|show (it|that|this) to",
                       re.IGNORECASE)
@@ -244,6 +256,28 @@ class McpClient:
         headers = self._headers(token)
         return self.api.post(path, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
                              headers=headers)
+
+    def modern(self, method: str, params: dict | None = None, *, capabilities: dict | None = None, name: str = "twin-client",
+               version: str = MODERN, token: str | None = None, headers: dict | None = None, drop: tuple = (),
+               meta: dict | None = None, path: str = "/api/mcp") -> httpx.Response:
+        """A request of the 2026-07-28 revision, as a modern client sends it: the version, the client and its capabilities in
+        ``_meta`` on every request, ``MCP-Protocol-Version`` and ``Mcp-Method`` (and ``Mcp-Name`` for a call, a prompt or a read) as
+        headers, and no session id. ``headers`` adds or replaces a header, ``drop`` removes one (by lower-case name), ``meta``
+        replaces the whole ``_meta``."""
+        params = dict(params or {})
+        params["_meta"] = meta if meta is not None else {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientInfo": {"name": name, "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": capabilities or {}}
+        sent = {"Authorization": f"Bearer {token or self.tokens['access_token']}", "MCP-Protocol-Version": version,
+                "Mcp-Method": method}
+        if method in NAMED and isinstance(params.get(NAMED[method]), str):
+            sent["Mcp-Name"] = mcp_name_header(params[NAMED[method]])
+        sent.update(headers or {})
+        for gone in drop:
+            for key in [k for k in sent if k.lower() == gone.lower()]:
+                del sent[key]
+        return self.api.post(path, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, headers=sent)
 
     def tool(self, tool_name: str, /, **arguments) -> dict:
         res = self.mcp("tools/call", {"name": tool_name, "arguments": arguments})

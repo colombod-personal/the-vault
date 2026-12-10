@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse, Response
 from .. import analytics, card_roles, config, deck_ideas, experts, observability
 from ..deck_tools import FORMATS
 from ..models import User
-from . import mcp_profile, mcp_session, mcp_ui
+from . import mcp_modern, mcp_profile, mcp_session, mcp_ui
 from .mcp_catalog import GROUNDING, PROMPTS, catalog_tools, provenance_blocks, render_prompt
 from .schemas import MAX_ID
 
@@ -1054,8 +1054,23 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
                 return JSONResponse(_rpc_error(None, -32600, f"Invalid request: {why}"), status_code=400)
             answers = [a for a in [await guarded(request, m, i) for i, m in enumerate(message)] if a is not None]
             return JSONResponse(answers, headers=session_headers(request)) if answers else Response(status_code=202)
+        if mcp_modern.is_modern(message, request.headers):  # the 2026-07-28 revision: no handshake, no session id (mcp_modern.py)
+            return await modern_answer(request, message)
         answer = await guarded(request, message)
         return JSONResponse(answer, headers=session_headers(request)) if answer is not None else Response(status_code=202)
+
+    def server_identity(request: Request) -> dict:
+        return {"name": "the-vault", "title": "The Vault", "version": "1", "websiteUrl": request.app.state.settings.base_url}
+
+    async def modern_answer(request: Request, message: dict) -> Response:
+        try:
+            request.state.modern = mcp_modern.validate(message, request.headers)
+        except mcp_modern.Refusal as no:
+            error = {"code": no.code, "message": no.message, **({"data": no.data} if no.data else {})}
+            return JSONResponse({"jsonrpc": "2.0", "id": message.get("id"), "error": error}, status_code=no.status)
+        answer = await guarded(request, message)
+        answer, status = mcp_modern.finish(message["method"], answer, server_identity(request))
+        return JSONResponse(answer, status_code=status)
 
     async def guarded(request: Request, msg: Any, part: int | None = None) -> dict | None:
         """``handle``, with an exception it did not expect turned into a JSON-RPC internal error that says when to retry and
@@ -1098,6 +1113,8 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
             # A host that gives a plugin's tools a size budget (the Codex family) gets the compact list (mcp_profile).
             compact = mcp_profile.is_compact_client(info.get("name"))
             log.info("MCP initialize from %s: MCP Apps extension %s", who, "advertised" if ui else "not advertised")
+            log.info("MCP initialize from %s: protocol %s, extensions %s", who, mcp_modern.protocol_of(asked),
+                     mcp_modern.extensions_of(params.get("capabilities")))
             if compact:
                 log.info("MCP initialize from %s: compact tool list", who)
             request.state.new_session = mcp_session.issue(request.app.state.settings.session_secret, ui, compact)
@@ -1114,15 +1131,30 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
                                           "mimeType": "image/svg+xml", "sizes": ["any"]}]},
                 "instructions": INSTRUCTIONS + (mcp_profile.INSTRUCTIONS_NOTE if compact else ""),
             })
+        modern = getattr(request.state, "modern", None)
+        if modern is not None and method in ("server/discover", "tools/list"):
+            # What the connection is: revision and declared extensions (names only; no person, no token).
+            log.info("MCP %s from %s/%s: protocol %s, extensions %s", "discover" if method == "server/discover" else method,
+                     mcp_modern.clean(modern.client.get("name")), mcp_modern.clean(modern.client.get("version")),
+                     modern.version, mcp_modern.extensions_of(modern.capabilities))
+        if method == "server/discover" and modern is not None:
+            compact = mcp_profile.is_compact_client(modern.client.get("name"))
+            return _result(id_, mcp_modern.discover_result(
+                server_identity(request), INSTRUCTIONS + (mcp_profile.INSTRUCTIONS_NOTE if compact else "")))
         if method == "ping":
             return _result(id_, {})
         if method == "tools/list":
             # A client that connected here and said it cannot show MCP Apps gets no view links; one that did, or one we
             # have no session for (an older connection, a client that ignores session ids), gets them, as before.
             settings = request.app.state.settings
-            views = (not settings.mcp_apps_require_capability
-                     or mcp_session.read(settings.session_secret, request.headers.get(mcp_session.HEADER)) is not False)
-            if mcp_session.compact(settings.session_secret, request.headers.get(mcp_session.HEADER)):
+            if modern is not None:  # no session id in this era: the request itself says what the client can show and who it is
+                views = not settings.mcp_apps_require_capability or mcp_session.advertises_ui(modern.capabilities)
+                compact = mcp_profile.is_compact_client(modern.client.get("name"))
+            else:
+                views = (not settings.mcp_apps_require_capability
+                         or mcp_session.read(settings.session_secret, request.headers.get(mcp_session.HEADER)) is not False)
+                compact = mcp_session.compact(settings.session_secret, request.headers.get(mcp_session.HEADER))
+            if compact:
                 return _result(id_, {"tools": mcp_profile.tool_list(BY_NAME, scopes, ui=views)})
             return _result(id_, {"tools": [t.schema(ui=views) for t in TOOLS if t.listed_for(scopes)]})
         if method == "resources/list":  # the MCP Apps views (ui:// pages); there is nothing else to read
