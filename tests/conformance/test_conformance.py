@@ -572,20 +572,51 @@ def test_the_bracket_rules_the_hint_follows_are_still_what_wizards_publishes(rea
             assert statement.replace("\u2019", "'") in text, f"{url} no longer says: {statement}"
 
 
-def test_the_permanent_fast_mana_list_is_still_what_wizards_publishes(real):
-    """vault.brackets.PERMANENT_FAST_MANA is the "Permanent Fast Mana" category of the Game Changers on the Commander format page
-    (Scryfall flags Game Changers but not their category). The page carries each category as an escaped HTML list of card names."""
+def _game_changer_categories(client) -> dict[str, set[str]]:
+    """The Game Changers on Wizards' Commander format page, by category ("Tutors", "Permanent Fast Mana", ...). The page carries
+    each category as an entry titled "... Game Changer Wiki <category>", with its cards as an escaped HTML list of auto-cards."""
     import re
 
-    from vault import brackets
-
-    page = real.get("https://magic.wizards.com/en/formats/commander", headers=RULES_HEADERS)
+    page = client.get("https://magic.wizards.com/en/formats/commander", headers=RULES_HEADERS)
     assert page.status_code == 200
     raw = page.text.replace("\\u003C", "<").replace("\\u003E", ">").replace("\\u002F", "/").replace('\\"', '"')
-    blocks = re.findall(r'Permanent Fast Mana",copy:"(.*?)"\s*[,}]', raw, re.S)
-    assert blocks, "the page no longer carries a Permanent Fast Mana card list where the test looks for it"
-    names = {n.replace("\u2019", "'").strip() for n in re.findall(r"<auto-card[^>]*>([^<]+)</auto-card>", blocks[-1])}
+    entries = re.findall(r'entryTitle:"[^"]*Game Changer Wiki [^"]*",topic:"([^"]+)",copy:"(.*?)"\s*[,}]', raw, re.S)
+    categories: dict[str, set[str]] = {}
+    for topic, copy in entries:
+        names = {n.replace("\u2019", "'").strip() for n in re.findall(r"<auto-card[^>]*>([^<]+)</auto-card>", copy)}
+        if names:
+            categories[topic] = names  # a category repeated later on the page replaces the earlier copy
+    assert categories, "the page no longer carries the Game Changer categories where the test looks for them"
+    return categories
+
+
+def test_the_permanent_fast_mana_list_is_still_what_wizards_publishes(real):
+    """vault.brackets.PERMANENT_FAST_MANA is the "Permanent Fast Mana" category of the Game Changers on the Commander format page
+    (Scryfall flags Game Changers but not their category)."""
+    from vault import brackets
+
+    categories = _game_changer_categories(real)
+    assert "Permanent Fast Mana" in categories, f"no Permanent Fast Mana category on the page; categories: {sorted(categories)}"
+    names = categories["Permanent Fast Mana"]
     assert names == set(brackets.PERMANENT_FAST_MANA), f"added: {sorted(names - brackets.PERMANENT_FAST_MANA)}, removed: {sorted(brackets.PERMANENT_FAST_MANA - names)}"
+
+
+def test_scryfalls_game_changer_flags_are_the_list_wizards_publishes(real):
+    """The bracket hint counts a deck's Game Changers from Scryfall's ``game_changer`` flag (``vault.catalog_sync`` copies it every
+    night). Wizards changes the list (ten added and four removed on 2026-12-14); if Scryfall has not followed, every deck's count and
+    floor is wrong without any test noticing. ``is:gamechanger`` searches the same flag the bulk file carries. A double-faced card
+    is named by its front face on Wizards' page."""
+    wizards = set().union(*_game_changer_categories(real).values())
+    flagged: set[str] = set()
+    url, params = "https://api.scryfall.com/cards/search", {"q": "is:gamechanger", "unique": "cards"}
+    while url:
+        r = real.get(url, params=params)
+        assert r.status_code == 200, r.text[:200]
+        body = r.json()
+        flagged |= {c["name"].split(" // ")[0] for c in body["data"]}
+        url, params = (body.get("next_page"), None) if body.get("has_more") else (None, None)
+    assert flagged == wizards, (f"on Wizards' list but not flagged by Scryfall: {sorted(wizards - flagged)}; "
+                                f"flagged by Scryfall but not on Wizards' list: {sorted(flagged - wizards)}")
 
 
 # -- GitHub issues and Neon's console (twins/github.py, twins/neon.py: the budget guard, #64) ---------------------------------
