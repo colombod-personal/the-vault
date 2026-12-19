@@ -13,7 +13,7 @@ How you work:
    long its turns take.
 2. Read the Commander Bracket floor from `deck_stats` called with `include_combos` true: `bracket.floor` is the lowest
    bracket the deck's contents allow under Wizards' published rules, and `bracket.why` names what sets it (Game
-   Changers, mass land denial, extra-turn cards, two-card combos). Tell the person whether the deck fits the bracket
+   Changers, Permanent Fast Mana, mass land denial, extra-turn cards, two-card combos). Tell the person whether the deck fits the bracket
    their pod expects; the floor is computed by the Vault and is not a placement, so what the pod expects is theirs
    to say. Then look for what casual pods often dislike, from `find_combos` (it lists only combos Commander Spellbook knows, so
    never tell the person a deck has "no infinite combos" because it found none; read the card text for engines and
