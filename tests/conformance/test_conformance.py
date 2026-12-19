@@ -523,38 +523,69 @@ def test_wizards_cdn_keeps_earlier_editions_under_their_dated_names_and_answers_
 
 BRACKET_STATEMENTS = {
     "https://magic.wizards.com/en/formats/commander": [
-        "Bracket 1 and 2 decks exclude Game Changers. Bracket 3 allows for up to three Game Changers. Brackets 4 and 5 allow for unlimited Game Changers.",
-        "two-card infinite combos, extra turns, mass land denial",
+        "Brackets 1 and 2: no Game Changers",
+        "Bracket 3: 0 - 3 Game Changers, none from the Permanent Fast Mana category",
+        "Bracket 4: 0 - 6 Game Changers, up to three from the Permanent Fast Mana category",
+        "Bracket 5: no restrictions",
+        "Sol Ring is not a Game Changer and is not counted as Permanent Fast Mana",
     ],
     "https://magic.wizards.com/en/news/announcements/introducing-commander-brackets-beta": [
-        "you should not expect to see these cards anywhere in Brackets 1\u20133",
-        "Armageddon, Ruination, Sunder, Winter Orb, and Blood Moon",
-        "No intentional two-card infinite combos or mass land denial. Extra-turn cards should only appear in low quantities",
+        "Armageddon, Ruination, Sunder, Winter Orb, and Blood Moon",  # what mass land denial means (vault.role_rules)
     ],
     "https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-october-21-2025": [
         "remove the tutor restrictions from Commander Brackets entirely",
     ],
+    "https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026": [
+        "Bracket 3 no longer allows permanent fast mana on the Game Changers list or two-card combos",
+        "If you want two-card combos, you need to move up to Bracket 4",
+        "Up to six Game Changers, and up to three of them can be fast mana No mass land denial",
+        "No intent to take multiple extra turns",
+        "following the rule of no more than one extra-turn card per deck will generally get you there",
+        "The current Brackets 4 and 5 have been combined into a new Bracket 5",
+    ],
 }
 
 
-def test_the_bracket_rules_the_hint_follows_are_still_what_wizards_publishes(real):
-    """vault.brackets holds thresholds read from these pages on 2026-10-07 (Game Changer limits per bracket, mass land denial out of
-    Brackets 1 to 3, extra-turn and two-card combo limits, no tutor limit). If Wizards changes one of these statements, this fails the
-    night it changes: update vault/brackets.py (its constants, RULE texts and RULES_READ) and the briefs that rely on it."""
+def _page_text(client, url: str) -> str:
+    """The page's text with tags dropped, entities read and spaces collapsed (the page data carries its text escaped)."""
     import html
     import re
 
+    page = client.get(url, headers=RULES_HEADERS)
+    assert page.status_code == 200, url
+    raw = page.text.replace("\\u003C", "<").replace("\\u003E", ">").replace("\\n", " ")
+    text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw)))
+    return re.sub(r"\s+([,.;:])", r"\1", text.replace("\u2019", "'").replace("\u2011", "-"))  # a link between words leaves a space before a comma
+
+
+def test_the_bracket_rules_the_hint_follows_are_still_what_wizards_publishes(real):
+    """vault.brackets holds thresholds read from these pages on 2026-12-19, after Wizards' update of 2026-12-14 (Game Changer and
+    Permanent Fast Mana limits per bracket, no two-card combos or multiple extra turns below Bracket 4, no mass land denial below
+    Bracket 5, no tutor limit). If Wizards changes one of these statements, this fails the night it changes: update vault/brackets.py
+    (its constants, RULE texts and RULES_READ) and the briefs that rely on it."""
     from vault import brackets
 
     assert {s["url"] for s in brackets.SOURCES} == set(BRACKET_STATEMENTS), "every page the hint cites is checked, and only those"
     for url, statements in BRACKET_STATEMENTS.items():
-        page = real.get(url, headers=RULES_HEADERS)
-        assert page.status_code == 200, url
-        raw = page.text.replace("\\u003C", "<").replace("\\u003E", ">").replace("\\n", " ")  # the page data carries its text escaped
-        text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw)))
-        text = re.sub(r"\s+([,.;:])", r"\1", text.replace("\u2019", "'").replace("\u2011", "-"))  # a link between words leaves a space before a comma
+        text = _page_text(real, url)
         for statement in statements:
             assert statement.replace("\u2019", "'") in text, f"{url} no longer says: {statement}"
+
+
+def test_the_permanent_fast_mana_list_is_still_what_wizards_publishes(real):
+    """vault.brackets.PERMANENT_FAST_MANA is the "Permanent Fast Mana" category of the Game Changers on the Commander format page
+    (Scryfall flags Game Changers but not their category). The page carries each category as an escaped HTML list of card names."""
+    import re
+
+    from vault import brackets
+
+    page = real.get("https://magic.wizards.com/en/formats/commander", headers=RULES_HEADERS)
+    assert page.status_code == 200
+    raw = page.text.replace("\\u003C", "<").replace("\\u003E", ">").replace("\\u002F", "/").replace('\\"', '"')
+    blocks = re.findall(r'Permanent Fast Mana",copy:"(.*?)"\s*[,}]', raw, re.S)
+    assert blocks, "the page no longer carries a Permanent Fast Mana card list where the test looks for it"
+    names = {n.replace("\u2019", "'").strip() for n in re.findall(r"<auto-card[^>]*>([^<]+)</auto-card>", blocks[-1])}
+    assert names == set(brackets.PERMANENT_FAST_MANA), f"added: {sorted(names - brackets.PERMANENT_FAST_MANA)}, removed: {sorted(brackets.PERMANENT_FAST_MANA - names)}"
 
 
 # -- GitHub issues and Neon's console (twins/github.py, twins/neon.py: the budget guard, #64) ---------------------------------

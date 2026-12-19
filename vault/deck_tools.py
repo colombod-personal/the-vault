@@ -262,9 +262,10 @@ def stats(db: Session, resolved: Resolved, combos: dict | None = None) -> dict:
         "unmatched": resolved.unmatched,
         "game_changers": {
             "count": n_changers, "cards": changers,
-            "bracket_floor": 4 if n_changers > 3 else 3 if n_changers else None,
-            "note": "Scryfall marks Wizards' Game Changers. Brackets 1 and 2 allow none, Bracket 3 up to three (Wizards' Commander format "
-                    "page). This count alone gives `bracket_floor`; the full hint, with every input Wizards' rules name, is `bracket`.",
+            "bracket_floor": brackets.game_changer_floor(n_changers),
+            "note": "Scryfall marks Wizards' Game Changers. Brackets 1 and 2 allow none, Bracket 3 up to three, Bracket 4 up to six (Wizards' "
+                    "Commander format page). This count alone gives `bracket_floor`; the full hint, with every input Wizards' rules name "
+                    "(Permanent Fast Mana among them), is `bracket`.",
         },
         "bracket": bracket,
         "price_note": "Cheapest priced paper printing of each card, from Scryfall; see provenance for the date.",
