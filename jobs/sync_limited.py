@@ -43,7 +43,7 @@ from vault import limited_data, limited_stats, outbound
 from vault.config import Settings
 from vault.db import Database
 
-HOST = "17lands-public.s3.amazonaws.com"
+HOST = "data.17landscapes.com"  # linked from 17lands.com/public_datasets since Nov 2026; the old S3 bucket answers 403 for all
 SOURCE = limited_data.SOURCE_NAME
 USER_AGENT = sync_catalog.USER_AGENT
 DEFAULT_FORMATS = ("PremierDraft", "TradDraft")  # the two formats with a game and a draft file for every recent set
@@ -180,8 +180,8 @@ def _modified(response: httpx.Response):
 
 def discover(client: httpx.Client, db, scryfall_sets: list[dict], formats: list[str], today: date) -> dict:
     """The rolling window (design sections 4 and 14): per format, the ``limited_window.WINDOW_SETS`` newest recent sets whose game
-    file exists. Scryfall's sets are asked about newest first, each with one HEAD per format, and the walk stops at the eighth; 403
-    means 17Lands has not published the file (yet), so the set is passed over. A set already stored whose game file is 403 now (a
+    file exists. Scryfall's sets are asked about newest first, each with one HEAD per format, and the walk stops at the eighth; 404
+    means 17Lands has not published the file (yet), so the set is passed over. A set already stored whose game file is 404 now (a
     withdrawn file) keeps its place and its rows, as in ``plan``. Returns ``{"window", "embargoed", "problems"}``; a HEAD that
     failed is a problem (the window is then not certain, so nothing is deleted on its strength)."""
     found, embargoed = limited_window.candidates(scryfall_sets, today)
@@ -246,7 +246,7 @@ def plan(client: httpx.Client, db, pairs: list[tuple[str, str]]) -> list[dict]:
                 item |= {"status": "failed", "reason": str(exc)}
                 items.append(item)
                 continue
-            if head.status_code in (403, 404):  # S3 answers 403 for a file that is not there
+            if head.status_code in (403, 404):  # the host answers 404 for a file that is not there (the old S3 bucket answered 403)
                 with db.sessions() as session:
                     stored = limited_data.previous(session, set_code, fmt, kind)
                 item |= {"status": "no_longer_published" if stored else "not_published",
