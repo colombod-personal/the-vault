@@ -11,6 +11,7 @@ The two doors an agent then uses:
 
 1. **MCP server:** `POST /api/mcp`. Any MCP client (Claude Desktop and Code, IDEs, agent
    frameworks) gets typed tools with descriptions, and needs no code.
+   It speaks MCP revision 2026-07-28 (no handshake: `server/discover`) and the older ones, on the same endpoint (`docs/mcp-apps.md`).
 2. **HTTP API:** `/api/v1`. It is hypermedia (follow `_links` from `GET /api/v1`) and has an
    OpenAPI description, for code-writing agents and scripts.
 

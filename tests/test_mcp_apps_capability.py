@@ -140,7 +140,7 @@ def test_the_log_says_which_host_advertised_the_extension_without_naming_a_perso
     with caplog.at_level(logging.INFO, logger="vault.api.mcp"):
         host.initialize(APPS_CAPABILITIES, name="Apps Host\nforged line")
         host.initialize({}, name="plain-host")
-    lines = [r.getMessage() for r in caplog.records if "MCP initialize" in r.getMessage()]
+    lines = [r.getMessage() for r in caplog.records if "MCP initialize" in r.getMessage() and "MCP Apps extension" in r.getMessage()]
     assert lines == ["MCP initialize from Apps Hostforged line/1: MCP Apps extension advertised",
                      "MCP initialize from plain-host/1: MCP Apps extension not advertised"]
 

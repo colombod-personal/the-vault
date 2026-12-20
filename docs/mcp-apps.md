@@ -31,6 +31,15 @@ show the tool's normal text answer, which has the same information.
   extension gets the same tools and the same text answers, only without `_meta.ui`. `initialize` logs one line per
   connection (`MCP initialize from <client>/<version>: MCP Apps extension advertised|not advertised`: name and version only), so the
   log shows what each real host says.
+- **Two protocol eras, one endpoint** (vault-4q3.2; `vault/api/mcp_modern.py`). The endpoint answers the 2026-07-28 revision as well
+  as 2025-06-18 and older. A modern request has no `initialize` and no session id: it carries the version, the client and its
+  capabilities in `_meta` and the headers `MCP-Protocol-Version`, `Mcp-Method` and (call, prompt, read) `Mcp-Name` (plain, or
+  `=?base64?...?=`). The era is told by the body (modern `_meta`, or `server/discover`), never by one header; `initialize`, a request
+  with no modern `_meta` and a batch are served as before. A header that disagrees with the body is `400` `-32020`; an unknown
+  version `400` `-32022` with the supported list; an unknown method `404` `-32601`. Results carry `resultType`, and the lists
+  `ttlMs` (60 s) and `cacheScope` `private`. Only `io.modelcontextprotocol/protocolVersion` in `_meta` (or `server/discover`) makes a body modern; other `io.modelcontextprotocol/` keys (such as `related-task`) stay legacy. `supportedVersions` and the `-32022` `supported` list include the legacy versions, but a per-request (modern) call naming one of them gets `-32022` again: those versions are spoken with `initialize`. **Which hosts are offered the views does not change**: in the modern era the same
+  rule reads the capabilities of the request instead of the signed id. `initialize`, `server/discover` and `tools/list` (modern) log
+  `MCP <method> from <client>/<version>: protocol <revision>, extensions <names>`. Not built: events, webhooks, tasks, skills (vault-4q3.3).
 - **Enforcement is on by default** (#50, #51; `MCP_APPS_REQUIRE_CAPABILITY=0` turns it off). It was switched on once the
   production log showed both hosts advertising the extension: claude.ai (25 initialize lines) and ChatGPT
   (`openai-mcp/1.0.0: MCP Apps extension advertised`, 2026-10-08 20:35 UTC).
