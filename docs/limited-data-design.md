@@ -44,7 +44,13 @@ with what the run printed and what it could not.
 
 ## 2. The files
 
-Address pattern (from the page's links): `https://17lands-public.s3.amazonaws.com/analysis_data/<kind>/<kind>_public.<SET>.<FORMAT>.csv.gz`
+**Moved, 2026-12-19:** since November 2026 the page links the files on `https://data.17landscapes.com` (a Cloudflare R2 bucket), with the
+same paths. A file there answers HEAD with 200 and `Content-Type: application/gzip`; a missing one answers **404** (not 403). The old S3
+bucket answers 403 for every file, so from late November the weekly job found nothing and reported every set as "no longer published"
+(the stored rows were kept). The job, the twin and the conformance check now use the new host. The rest of this section is as read on
+2026-10-09, on the old host.
+
+Address pattern (from the page's links, until November 2026): `https://17lands-public.s3.amazonaws.com/analysis_data/<kind>/<kind>_public.<SET>.<FORMAT>.csv.gz`
 with `<kind>` one of `draft_data`, `game_data`, `replay_data`. A file that exists answers HEAD with 200, a `Content-Length`,
 `Last-Modified`, an `ETag` and `Accept-Ranges: bytes`; one that does not exist answers 403 (checked 2026-10-09 with HEAD:
 `game_data_public.ZZZ.PremierDraft.csv.gz` gives 403; `draft_data_public.SOS.Sealed.csv.gz` gives 403). The Vault can therefore
