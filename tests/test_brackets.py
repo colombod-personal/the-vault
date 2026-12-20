@@ -31,6 +31,14 @@ EXTRA = [
     card(29, "Tagged Rock", "Artifact", [], 2, rank=40, text="{T}: Add {C}."),
     card(30, "Thassa's Oracle", "Creature — Merfolk Wizard", ["U"], 2),
     card(31, "Demonic Consultation", "Instant", ["B"], 1),
+    card(32, "Changer Five", "Artifact", [], 1, game_changer=True),
+    card(33, "Changer Six", "Artifact", [], 1, game_changer=True),
+    card(34, "Changer Seven", "Artifact", [], 1, game_changer=True),
+    card(35, "Mox Opal", "Legendary Artifact", [], 0, game_changer=True, text="Metalcraft — {T}: Add one mana of any color."),
+    card(36, "Mana Vault", "Artifact", [], 1, game_changer=True, text="{T}: Add {C}{C}{C}."),
+    card(37, "Ancient Tomb", "Land", [], 0, game_changer=True, text="{T}: Add {C}{C}. Ancient Tomb deals 2 damage to you."),
+    card(38, "Chrome Mox", "Artifact", [], 0, game_changer=True, text="Imprint"),
+    card(39, "Test Temporal Mastery", "Sorcery", ["U"], 7, text="Take an extra turn after this one."),
 ]
 
 
@@ -88,40 +96,63 @@ def test_a_deck_with_none_of_the_inputs_has_floor_one_and_lists_every_input(load
     answer = stats(loaded, DECK)
     b = answer["result"]["bracket"]
     wizards = [i for i in answer["provenance"][0]["inputs"] if i["source"] == "Wizards of the Coast"]
-    assert len(wizards) == 1 and wizards[0]["url"] == brackets.SOURCES[0]["url"] and wizards[0]["as_of"] == "2026-10-07"
+    assert len(wizards) == 1 and wizards[0]["url"] == brackets.SOURCES[0]["url"] and wizards[0]["as_of"] == "2026-12-19"
     assert "Commander Brackets" in wizards[0]["origin"] and wizards[0]["notice"]  # the Fan Content notice travels with Wizards' material
     assert b["floor"] == 1 and "Bracket 1" in b["floor_means"]
-    assert set(b["inputs"]) == {"game_changers", "mass_land_denial", "extra_turns", "tutors", "two_card_combos"}
+    assert set(b["inputs"]) == {"game_changers", "fast_mana", "mass_land_denial", "extra_turns", "tutors", "two_card_combos"}
     assert all(i["rule"] for i in b["inputs"].values())
     assert b["label"].startswith("Computed by the Vault") and "not a placement" in b["label"]
     assert b["inputs"]["two_card_combos"]["checked"] is False and "include_combos" in b["inputs"]["two_card_combos"]["reason"]
     assert any("not checked" in w for w in b["why"])  # the floor may be higher, and it says so
-    assert b["not_computed"] and b["rules_read_on"] == "2026-10-07" and "provenance" in b["sources"]
+    assert b["not_computed"] and b["rules_read_on"] == "2026-12-19" and "provenance" in b["sources"]
 
 
-def test_game_changers_set_floor_three_up_to_three_and_four_above(loaded):
+def test_game_changers_set_floor_three_up_to_three_four_up_to_six_and_five_above(loaded):
     one = stats(loaded, deck_with("Changer One", "Test Rock"))["result"]
     assert one["bracket"]["floor"] == 3 and one["bracket"]["inputs"]["game_changers"]["count"] == 1
-    assert one["game_changers"]["bracket_floor"] == 3  # the older field is unchanged
+    assert one["game_changers"]["bracket_floor"] == 3  # the count-only field follows the same limits
     three = stats(loaded, deck_with("Changer One", "Changer Two", "Changer Three"))["result"]["bracket"]
     assert three["floor"] == 3 and three["inputs"]["game_changers"]["count"] == 3
     four = stats(loaded, deck_with("Changer One", "Changer Two", "Changer Three", "Changer Four"))["result"]["bracket"]
     assert four["floor"] == 4 and four["inputs"]["game_changers"]["floor"] == 4
-    assert "game changers (4) sets a floor of 4" in four["why"][0]
+    assert "game changers (4) sets a floor of 4" in four["why"][0] and "High-Power" in four["floor_means"]
+    six = stats(loaded, deck_with(*(f"Changer {n}" for n in ("One", "Two", "Three", "Four", "Five", "Six"))))["result"]
+    assert six["bracket"]["floor"] == 4 and six["game_changers"]["bracket_floor"] == 4
+    seven = stats(loaded, deck_with(*(f"Changer {n}" for n in ("One", "Two", "Three", "Four", "Five", "Six", "Seven"))))["result"]
+    assert seven["bracket"]["floor"] == 5 and seven["game_changers"]["bracket_floor"] == 5 and "Unlimited" in seven["bracket"]["floor_means"]
 
 
-def test_mass_land_denial_found_by_its_text_sets_floor_four_and_says_how_it_was_found(loaded):
+def test_permanent_fast_mana_game_changers_set_floor_four_up_to_three_and_five_above(loaded):
+    one = stats(loaded, deck_with("Mox Opal", "Test Rock"))["result"]["bracket"]
+    assert one["floor"] == 4 and one["inputs"]["fast_mana"]["count"] == 1 and one["inputs"]["game_changers"]["floor"] == 3
+    assert one["inputs"]["fast_mana"]["cards"] == [{"name": "Mox Opal", "quantity": 1}] and "Sol Ring" in one["inputs"]["fast_mana"]["rule"]
+    three = stats(loaded, deck_with("Mox Opal", "Mana Vault", "Ancient Tomb"))["result"]["bracket"]
+    assert three["floor"] == 4 and three["inputs"]["fast_mana"]["floor"] == 4
+    four = stats(loaded, deck_with("Mox Opal", "Mana Vault", "Ancient Tomb", "Chrome Mox"))["result"]["bracket"]
+    assert four["floor"] == 5 and four["why"][0].startswith("fast mana (4)")
+    plain = stats(loaded, deck_with("Changer One", "Tagged Rock"))["result"]["bracket"]  # a Game Changer that is not fast mana
+    assert plain["inputs"]["fast_mana"]["count"] == 0 and plain["floor"] == 3
+
+
+def test_the_fast_mana_list_is_wizards_twelve_cards_and_leaves_sol_ring_out():
+    assert len(brackets.PERMANENT_FAST_MANA) == 12 and "Sol Ring" not in brackets.PERMANENT_FAST_MANA
+    assert {"Mox Opal", "Mox Amber", "Gemstone Caverns", "Mana Vault", "Gaea's Cradle"} <= brackets.PERMANENT_FAST_MANA
+
+
+def test_mass_land_denial_found_by_its_text_sets_floor_five_and_says_how_it_was_found(loaded):
     b = stats(loaded, deck_with("Test Armageddon"))["result"]["bracket"]
-    assert b["floor"] == 4
+    assert b["floor"] == 5
     found = b["inputs"]["mass_land_denial"]["cards"][0]
     assert found["name"] == "Test Armageddon" and found["basis"] == "computed" and found["rule"] == "mass-land-denial"
     assert "Wizards" in b["inputs"]["mass_land_denial"]["rule"]
 
 
-def test_an_extra_turn_card_sets_floor_two_and_is_only_counted(loaded):
-    b = stats(loaded, deck_with("Test Time Warp"))["result"]["bracket"]
-    assert b["floor"] == 2 and b["inputs"]["extra_turns"]["count"] == 1
-    assert any("chained" in n for n in b["not_computed"])  # what it cannot see is said in the answer
+def test_one_extra_turn_card_sets_no_floor_and_two_set_floor_four(loaded):
+    one = stats(loaded, deck_with("Test Time Warp"))["result"]["bracket"]
+    assert one["floor"] == 1 and one["inputs"]["extra_turns"]["count"] == 1 and one["inputs"]["extra_turns"]["floor"] is None
+    assert any("recur" in n for n in one["not_computed"])  # what it cannot see is said in the answer
+    two = stats(loaded, deck_with("Test Time Warp", "Test Temporal Mastery"))["result"]["bracket"]
+    assert two["floor"] == 4 and two["inputs"]["extra_turns"]["count"] == 2 and "multiple extra turns" in two["inputs"]["extra_turns"]["rule"]
 
 
 def test_tutors_are_listed_but_set_no_floor_because_wizards_removed_the_limit(loaded):
@@ -132,18 +163,18 @@ def test_tutors_are_listed_but_set_no_floor_because_wizards_removed_the_limit(lo
 
 
 def test_the_floor_is_the_highest_input(loaded):
-    b = stats(loaded, deck_with("Changer One", "Test Time Warp", "Test Armageddon"))["result"]["bracket"]
-    assert b["floor"] == 4 and len(b["why"]) >= 3 and b["why"][0].startswith("mass land denial")
+    b = stats(loaded, deck_with("Changer One", "Test Time Warp", "Test Temporal Mastery", "Test Armageddon"))["result"]["bracket"]
+    assert b["floor"] == 5 and len(b["why"]) >= 3 and b["why"][0].startswith("mass land denial")
 
 
-def test_two_card_combos_from_commander_spellbook_set_floor_three_only_when_asked(loaded, universe):
+def test_two_card_combos_from_commander_spellbook_set_floor_four_only_when_asked(loaded, universe):
     deck = deck_with("Thassa's Oracle", "Demonic Consultation", "Test Rock")
     quiet = stats(loaded, deck)
     assert not [c for c in universe.spellbook.calls if c.path == "/find-my-combos"]  # the deck is not sent unless asked
     assert quiet["result"]["bracket"]["inputs"]["two_card_combos"]["checked"] is False
     asked = stats(loaded, deck, include_combos=True)
     b = asked["result"]["bracket"]
-    assert b["floor"] == 3 and b["inputs"]["two_card_combos"]["checked"] is True
+    assert b["floor"] == 4 and b["inputs"]["two_card_combos"]["checked"] is True
     combo = b["inputs"]["two_card_combos"]["combos"][0]
     assert sorted(combo["cards"]) == ["Demonic Consultation", "Thassa's Oracle"] and "Win the game" in combo["produces"]
     assert combo["url"].startswith("https://commanderspellbook.com/combo/") and combo["source"] == "Commander Spellbook"
@@ -212,9 +243,9 @@ def test_the_tool_takes_include_combos_and_the_mcp_answer_has_the_bracket(loaded
     assert "include_combos" in tool.properties and "bracket" in tool.description
     assert not any(w in tool.description.lower() for w in ("always", "never ask", "no need to confirm"))
     result = call_tool(bot, token, "deck_stats", text=deck_with("Thassa's Oracle", "Demonic Consultation"), include_combos=True)["structuredContent"]
-    assert result["result"]["bracket"]["floor"] == 3
+    assert result["result"]["bracket"]["floor"] == 4
 
 
 def test_the_hints_constants_name_the_pages_they_were_read_from():
     assert all(s["url"].startswith("https://magic.wizards.com/en/") for s in brackets.SOURCES)
-    assert brackets.RULES_READ.isoformat() == "2026-10-07"
+    assert brackets.RULES_READ.isoformat() == "2026-12-19"
