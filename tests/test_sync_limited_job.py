@@ -319,9 +319,9 @@ def test_the_database_budget_stops_the_job_before_it_asks_for_anything(env, univ
 # -- the host's behaviour -------------------------------------------------------------------------------------------------------
 
 def test_a_file_that_is_not_published_is_reported_and_is_not_a_failure(env, universe, small_files):
-    report = run(universe)  # nothing published: S3 answers 403 for a file that does not exist
+    report = run(universe)  # nothing published: the host answers 404 for a file that does not exist
     assert set(states(report).values()) == {"not_published"}
-    assert [c.status for c in universe.seventeenlands.calls] == [403, 403]
+    assert [c.status for c in universe.seventeenlands.calls] == [404, 404]
 
 
 def test_a_file_that_was_withdrawn_keeps_its_stored_rows_and_the_run_does_not_fail(env, universe, small_files):

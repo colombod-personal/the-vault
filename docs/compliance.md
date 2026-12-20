@@ -175,7 +175,9 @@ Design and evidence: `docs/limited-data-design.md` (what was read, the licence c
 [the public datasets page](https://www.17lands.com/public_datasets) ("Unless otherwise noted, these data sets are licensed under a Creative
 Commons Attribution 4.0 International License"), the terms of service, the usage guidelines, the FAQ, the metrics definitions, `robots.txt`
 (disallows only `/card_data/details` and `/data/card_based_performance`) and the [CC BY 4.0 legal code](https://creativecommons.org/licenses/by/4.0/legalcode.en).
-The files live on `17lands-public.s3.amazonaws.com`. The job asks that host only for the game and draft files of the sets it is given.
+The files live on `data.17landscapes.com` (the page's links since November 2026; until then `17lands-public.s3.amazonaws.com`, which now
+answers 403 for every file). That host's `robots.txt`, read 2026-12-19, holds only Cloudflare's explanation of content signals, with no
+signal and no rule set. The job asks that host only for the game and draft files of the sets it is given.
 
 | Requirement | Where it comes from | What it means for us |
 |---|---|---|

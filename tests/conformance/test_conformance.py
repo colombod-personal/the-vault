@@ -468,16 +468,16 @@ def test_wizards_rules_text_is_plain_text_the_vault_can_parse_and_the_twin_answe
     assert parsed.effective_date >= date(int(named[:4]), int(named[4:6]), int(named[6:])), "effective before the date in its own file name"
 
 
-# -- 17Lands: the public data files on S3 (twins/seventeenlands.py, jobs/sync_limited.py, #178) ------------------------------------
+# -- 17Lands: the public data files on data.17landscapes.com (twins/seventeenlands.py, jobs/sync_limited.py, #178) ------------------------------------
 # One HEAD request each (a file that exists, a file that does not): nothing is downloaded, and nothing here ever reads a file.
 
-LANDS_HOST = "https://17lands-public.s3.amazonaws.com/analysis_data"
+LANDS_HOST = "https://data.17landscapes.com/analysis_data"  # 17Lands moved here from S3 in Nov 2026
 
 
-def test_17lands_files_answer_head_with_a_version_and_a_missing_file_with_403_and_the_twin_does_alike(real, twin):
+def test_17lands_files_answer_head_with_a_version_and_a_missing_file_with_404_and_the_twin_does_alike(real, twin):
     """The job tells "published" from "not published" by a HEAD per set code and file, and reads a file's version from its ETag and
-    Last-Modified. S3 answers 403 (not 404) for a file that is not there, and 200 with Content-Length, Last-Modified, a quoted ETag and
-    Accept-Ranges for one that is. If this fails, the job's reading of the host is wrong: fix the twin first."""
+    Last-Modified. The host answers 404 for a file that is not there, and 200 with Content-Length, Last-Modified, a quoted ETag and
+    Accept-Ranges for one that is. (Until Nov 2026 the files were on S3, which answered 403 for a missing file.) If this fails, the job's reading of the host is wrong: fix the twin first."""
     import re
 
     present = "/game_data/game_data_public.HOB.PremierDraft.csv.gz"  # listed on 17lands.com/public_datasets on 2026-10-09
@@ -489,9 +489,9 @@ def test_17lands_files_answer_head_with_a_version_and_a_missing_file_with_403_an
         assert head.headers["content-length"].isdigit() and head.headers["accept-ranges"] == "bytes", who
         assert re.fullmatch(r'"[0-9a-f]{32}(-\d+)?"', head.headers["etag"]), f"{who}: {head.headers['etag']!r}"
         assert head.headers["last-modified"].endswith("GMT"), who
-        assert head.headers["content-type"].startswith("text/csv"), who  # the body is gzip: S3 is not told otherwise
+        assert head.headers["content-type"] == "application/gzip", who
         missing = client.head(LANDS_HOST + absent, headers={"User-Agent": HEADERS["User-Agent"], "Accept": "*/*"})
-        assert missing.status_code == 403, f"{who}: a file that is not there answers {missing.status_code}, not 403"
+        assert missing.status_code == 404, f"{who}: a file that is not there answers {missing.status_code}, not 404"
 def test_wizards_cdn_keeps_earlier_editions_under_their_dated_names_and_answers_404_for_any_other(real, twin):
     """vault.rules_live.LiveRules.compare (#107) finds the previous edition by asking HEAD for the file dated each day before the
     current file's date: 200 for an edition that was published, 404 for a name that never was. The page links only the current
@@ -563,6 +563,15 @@ GITHUB_HEADERS = {"User-Agent": HEADERS["User-Agent"], "Accept": "application/vn
 GITHUB_REPO = "colombod-personal/the-vault"
 
 
+def _skip_if_github_rate_limited(response) -> None:
+    """GitHub allows 60 requests an hour without a token per IP address, and GitHub-hosted runners share addresses, so some nights
+    the budget is spent before this test runs. That answer (403, ``x-ratelimit-remaining: 0``) says nothing about the twin: skip,
+    and say so. Any other answer is checked as usual."""
+    if response.status_code in (403, 429) and response.headers.get("x-ratelimit-remaining") == "0":
+        pytest.skip(f"GitHub's unauthenticated rate limit is spent on this runner ({response.status_code}: "
+                    f"{response.text[:120]!r}); nothing was compared")
+
+
 def test_github_lists_a_public_repositorys_issues_without_a_token_and_refuses_an_unauthenticated_write(real, twin):
     """What jobs/budget_alert.py relies on: a public repository's open issues are readable without a token (pull requests are in
     the list, with a pull_request key), and opening one without a token is a 401 with this body. The twin's issue has only fields
@@ -572,10 +581,12 @@ def test_github_lists_a_public_repositorys_issues_without_a_token_and_refuses_an
     url = f"https://api.github.com/repos/{GITHUB_REPO}/issues"
     r = real.get(url, params={"state": "open", "per_page": 5}, headers=GITHUB_HEADERS)
     t = twin.get(url, params={"state": "open", "per_page": 5}, headers=GITHUB_HEADERS)
+    _skip_if_github_rate_limited(r)
     assert r.status_code == t.status_code == 200 and isinstance(r.json(), list)
     real_items = r.json()
     if not real_items:  # the repository can have no open issue or pull request; closed ones carry the same fields
         everything = real.get(url, params={"state": "all", "per_page": 5}, headers=GITHUB_HEADERS)
+        _skip_if_github_rate_limited(everything)
         assert everything.status_code == 200
         real_items = everything.json()
     assert real_items, f"{GITHUB_REPO} has no issues at all to compare the twin with"
@@ -590,6 +601,7 @@ def test_github_lists_a_public_repositorys_issues_without_a_token_and_refuses_an
     body = {"title": "conformance: never created"}
     r401 = real.post(url, json=body, headers=GITHUB_HEADERS)
     t401 = twin.post(url, json=body, headers=GITHUB_HEADERS)
+    _skip_if_github_rate_limited(r401)
     assert r401.status_code == t401.status_code == 401
     assert r401.json()["message"] == t401.json()["message"] == "Requires authentication" and invented(t401.json(), r401.json()) == []
     nobody = {**GITHUB_HEADERS, "User-Agent": ""}

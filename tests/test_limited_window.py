@@ -1,5 +1,5 @@
 """The rolling window of the Limited job and the terms re-read (#417, docs/limited-data-design.md sections 4 and 14), against the digital
-twins of Scryfall (the list of sets) and of 17Lands' S3 host (HEAD answers 200 for a file and 403 for one that is not there).
+twins of Scryfall (the list of sets) and of 17Lands' file host (HEAD answers 200 for a file and 404 for one that is not there).
 
 Dates are fixed: the job's clock reads 2026-10-10 (``env`` in tests/test_sync_limited_job.py). The files are the invented fixtures of
 tests/fixtures; nothing touches the network."""
@@ -124,11 +124,11 @@ def test_the_weekly_run_needs_no_input_both_formats_the_eight_newest_sets_and_no
 
 def test_a_ninth_set_arrives_the_oldest_goes_with_its_rows_in_the_same_run(env, universe, small_files):
     codes = month_sets(universe, 8)  # A01..A08
-    add_set(universe, "A09", "2026-09-20")  # released, but 17Lands has not published it: S3 answers 403
+    add_set(universe, "A09", "2026-09-20")  # released, but 17Lands has not published it: the host answers 404
     first = run(universe)
     assert first["window"]["PremierDraft"] == list(reversed(codes)) and first["removed"] == []
-    assert ("A09", "PremierDraft") in asked(universe) and ("A09", "PremierDraft") not in stored_sets(env)  # asked, passed over (403)
-    assert [c.status for c in universe.seventeenlands.calls if "A09" in c.path] == [403, 403]
+    assert ("A09", "PremierDraft") in asked(universe) and ("A09", "PremierDraft") not in stored_sets(env)  # asked, passed over (404)
+    assert [c.status for c in universe.seventeenlands.calls if "A09" in c.path] == [404, 404]
     assert len(stored_sets(env)) == 16
 
     universe.seventeenlands.calls.clear()
@@ -233,7 +233,7 @@ def test_nothing_is_deleted_when_nothing_is_published(env, universe, small_files
         for fmt in BOTH:
             for kind in ("game", "draft"):
                 universe.seventeenlands.unpublish(kind, code, fmt)
-    add_set(universe, "A03", "2026-03-01")  # not published either (403)
+    add_set(universe, "A03", "2026-03-01")  # not published either (404)
     report = run(universe)
     assert report["removed"] == [] and len(stored_sets(env)) == 4
     assert report["window"]["PremierDraft"] == ["A02", "A01"]  # the two stored ones keep their places; A03 is passed over
