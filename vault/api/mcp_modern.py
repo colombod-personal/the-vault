@@ -27,7 +27,8 @@ META_SERVER = "io.modelcontextprotocol/serverInfo"
 NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
 # results that carry caching hints (``ttlMs``, ``cacheScope``); everything is behind sign-in and the tool list depends on the token's
 # scopes, so the scope is private, and the time short: a deploy can change a list.
-CACHEABLE = {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read"}
+CACHEABLE = {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read",
+             "skills/list", "skills/get", "events/list"}
 TTL_MS = 60_000
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 SENTINEL = re.compile(r"=\?base64\?(.*)\?=", re.DOTALL)
@@ -115,10 +116,17 @@ def supported() -> list[str]:
     return [*SUPPORTED, *PROTOCOL_VERSIONS]
 
 
+def capabilities() -> dict:
+    """What the server offers, in both eras. ``events`` is the key ChatGPT and dots read (the draft they implement); the
+    ``extensions`` entry is SEP-3415's. Skills are SEP-2640's."""
+    return {"tools": {"listChanged": False}, "prompts": {"listChanged": False},
+            "resources": {"listChanged": False, "subscribe": False}, "events": {},
+            "extensions": {"io.modelcontextprotocol/skills": {}, "io.modelcontextprotocol/events": {}}}
+
+
 def discover_result(server_info: dict, instructions: str) -> dict:
     return {"supportedVersions": supported(),
-            "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False},
-                             "resources": {"listChanged": False, "subscribe": False}},
+            "capabilities": capabilities(),
             "_meta": {META_SERVER: server_info}, "instructions": instructions}
 
 

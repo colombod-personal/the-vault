@@ -1561,3 +1561,24 @@ the window. The tools are not core: the compact tool list for the Codex family i
 kept 30 days in a "Recovered" bucket; tags; a share is recoverable on the screen only, because a restore tool would let an injected assistant reopen
 an access the person revoked on purpose). `update_deck` still overwrites (20 saved versions remain). A deleted deck's content is still readable to the
 app before it deletes it. Whether the server should also require a human yes at the tool is still not built; the owner chose recoverability.
+
+## MCP events: webhooks to an address the client chose (vault-4q3.3, 2026-12-31)
+
+New: the Vault makes outbound POSTs to a URL a connected app or token holder supplies, and stores its signing key.
+Code: `vault/events.py`; tests: `tests/test_mcp_events.py`.
+
+| Threat | Mitigation |
+|---|---|
+| SSRF, DNS rebinding | https on 443 only, plain host names (no address literals, no userinfo); every resolved address public; the connection goes to the checked address with the host name for TLS; no redirects, no proxy; checked at each send |
+| Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 10 subscriptions a person |
+| Response oracle | only the challenge is read (64 KiB, never decompressed); errors are fixed words |
+| A read-only connection sends data out | it can only send what it can already read; payloads hold ids and facts, no list, file name or deck name |
+| Continued delivery after revocation | the grant or token is checked at every dispatch; gone or expired ends the subscription; no unlimited lifetime |
+| Cross-person tampering or reading | the key includes the person; another person's deck id matches nothing and says nothing |
+| Stored signing keys | encrypted with a key derived from the server secret; never exported; deleted with the account |
+| Web session misuse (CSRF) | subscribing needs a bearer credential, not the session cookie |
+
+Open risks: delivery is at least once (receivers drop repeats by `webhook-id`); two requests at once can send the same event;
+a slow receiver adds up to 8 seconds to the person's own change; a slow DNS answer is not bounded by that budget.
+
+Security review before merge: **not done yet**. The pull request stays a draft until someone who did not write it has reviewed it.

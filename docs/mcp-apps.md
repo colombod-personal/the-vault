@@ -39,7 +39,7 @@ show the tool's normal text answer, which has the same information.
   version `400` `-32022` with the supported list; an unknown method `404` `-32601`. Results carry `resultType`, and the lists
   `ttlMs` (60 s) and `cacheScope` `private`. Only `io.modelcontextprotocol/protocolVersion` in `_meta` (or `server/discover`) makes a body modern; other `io.modelcontextprotocol/` keys (such as `related-task`) stay legacy. `supportedVersions` and the `-32022` `supported` list include the legacy versions, but a per-request (modern) call naming one of them gets `-32022` again: those versions are spoken with `initialize`. **Which hosts are offered the views does not change**: in the modern era the same
   rule reads the capabilities of the request instead of the signed id. `initialize`, `server/discover` and `tools/list` (modern) log
-  `MCP <method> from <client>/<version>: protocol <revision>, extensions <names>`. Not built: events, webhooks, tasks, skills (vault-4q3.3).
+  `MCP <method> from <client>/<version>: protocol <revision>, extensions <names>`. Skills and webhook events are built (vault-4q3.3, `docs/mcp-extensions.md`); tasks are not.
 - **Enforcement is on by default** (#50, #51; `MCP_APPS_REQUIRE_CAPABILITY=0` turns it off). It was switched on once the
   production log showed both hosts advertising the extension: claude.ai (25 initialize lines) and ChatGPT
   (`openai-mcp/1.0.0: MCP Apps extension advertised`, 2026-10-08 20:35 UTC).

@@ -624,6 +624,28 @@ class IdempotentRequest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class EventSubscription(Base):
+    """A webhook an assistant asked for (MCP events/subscribe, vault.events). It ends at ``expires_at``, on unsubscribe,
+    or when the connection that made it is revoked. ``secret`` is the client's signing key, encrypted."""
+
+    __tablename__ = "event_subscriptions"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # derived from (person, url, name, arguments)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    credential_kind: Mapped[str] = mapped_column(String(8))  # grant | token
+    credential_id: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(40))
+    arguments: Mapped[dict] = mapped_column(JSON, default=dict)
+    url: Mapped[str] = mapped_column(String(2048))
+    secret: Mapped[bytes] = mapped_column(LargeBinary)
+    previous_secret: Mapped[bytes | None] = mapped_column(LargeBinary)  # after a rotation, both sign for a short while
+    previous_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cursor: Mapped[int] = mapped_column(BigInteger)  # the last row delivered
+    attempts: Mapped[int] = mapped_column(Integer, default=0)  # failed tries at the next one
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Card(Base):
     """Scryfall printing data for printings someone owns (refreshed by the daily sync)."""
 

@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from .importer import export_collection
 from .sharing import display_name
-from .models import AccessToken, ApiSession, Bucket, BucketBaseline, BuySettings, CardAnnotation, TagAssignment, OAuthClient, OAuthCode, OAuthConsent, OAuthGrant, OAuthRetiredRefresh, RetiredRefreshToken, Passkey, IdempotentRequest, AuthCode, EmailCode, CollectionBaseline, RecoveryItem, ResetSnapshot, CollectionValue, Deck, DeckVersion, Entry, Identity, Import, Share, StagedUpload, User
+from .models import AccessToken, ApiSession, Bucket, BucketBaseline, BuySettings, CardAnnotation, TagAssignment, OAuthClient, OAuthCode, OAuthConsent, OAuthGrant, OAuthRetiredRefresh, RetiredRefreshToken, Passkey, IdempotentRequest, AuthCode, EmailCode, CollectionBaseline, RecoveryItem, ResetSnapshot, CollectionValue, Deck, DeckVersion, EventSubscription, Entry, Identity, Import, Share, StagedUpload, User
 from .prices import history
 from .collection_view import CollectionView
 
@@ -218,6 +218,11 @@ def export_archive(db: Session, user: User) -> bytes:
              "expires_at": t.expires_at.isoformat(), "last_used_at": t.last_used_at and t.last_used_at.isoformat()}
             for t in db.scalars(select(AccessToken).where(AccessToken.user_id == user.id))
         ]))
+        z.writestr("event_subscriptions.json", _json([  # without the signing secret
+            {"event": s.name, "arguments": s.arguments, "callback_url": s.url, "created_at": s.created_at,
+             "expires_at": s.expires_at}
+            for s in db.scalars(select(EventSubscription).where(EventSubscription.user_id == user.id))
+        ]))
         z.writestr("connected_apps.json", _json(_connected_apps(db, user)))
         z.writestr("app_sessions.json", _json([
             {"client": a.client, "device_name": a.device_name, "created_at": a.created_at.isoformat(),
@@ -251,6 +256,7 @@ def personal_data(user_id: int) -> dict:
         "oauth_codes": delete(OAuthCode).where(OAuthCode.user_id == user_id),
         "oauth_grants": delete(OAuthGrant).where(OAuthGrant.user_id == user_id),
         "api_sessions": delete(ApiSession).where(ApiSession.user_id == user_id),
+        "event_subscriptions": delete(EventSubscription).where(EventSubscription.user_id == user_id),  # MCP events webhooks
         "access_tokens": delete(AccessToken).where(AccessToken.user_id == user_id),
         "passkeys": delete(Passkey).where(Passkey.user_id == user_id),
         "idempotent_requests": delete(IdempotentRequest).where(IdempotentRequest.user_id == user_id),

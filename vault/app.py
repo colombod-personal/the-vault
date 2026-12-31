@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 import hashlib
@@ -11,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from sqlalchemy.orm import Session
@@ -25,7 +27,7 @@ from starlette.requests import ClientDisconnect
 
 from . import auth as auth_module
 from . import observability
-from . import file_fetch, intake, oauth_clients, oauth_routes, oauth_server, outbound, passkeys, recent_signin, reviewer_routes, rules_live, tokens, uploads
+from . import events, file_fetch, intake, oauth_clients, oauth_routes, oauth_server, outbound, passkeys, recent_signin, reviewer_routes, rules_live, tokens, uploads
 from .api import buckets_api, buy_api, catalog_api, deck_api, ideas_api, independence_api, mcp, meta, metadata_api, reset_api, tags_api, v1
 from .api.hal import problem
 from .config import Settings
@@ -98,6 +100,7 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
     app.state.settings = settings
     app.state.client_fetcher = fetcher
     app.state.file_fetcher = file_fetch.FileFetcher(settings.file_intake_hosts, transport, resolver)  # a file a chat app hands over (vault.intake)
+    app.state.webhooks = events.Sender(transport, resolver)  # MCP events (vault.events)
     app.state.email_sender = make_sender(settings, transport)  # None without RESEND_API_KEY: the e-mailed code is then not offered
 
     @app.exception_handler(StarletteHTTPException)
@@ -213,6 +216,23 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
         db.ensure_migrated()
         yield from db.session()
 
+    def send_events(user_id: int) -> None:
+        try:
+            with db.sessions() as session:
+                events.dispatch(session, app.state.webhooks, settings.session_secret, user_id)
+        except Exception as exc:  # noqa: BLE001  (a delivery problem must never fail the change that was made)
+            logging.getLogger("vault.events").warning("event dispatch failed: %s", type(exc).__name__)
+
+    @app.middleware("http")
+    async def deliver_events_after_changes(request: Request, call_next):
+        """MCP events have no background worker: after a change that succeeded, what it made pending is sent (vault.events).
+        An MCP tool's change is its in-process API call, so the MCP endpoint itself is left out."""
+        response = await call_next(request)
+        user_id = getattr(request.state, "user_id", None)
+        if user_id and request.url.path != mcp.PATH and response.status_code < 300 and is_write(request.method, request.url.path):
+            await run_in_threadpool(send_events, user_id)
+        return response
+
     def optional_user(request: Request, session: Session = Depends(get_db)) -> User | None:
         """The caller: a bearer token (native apps, or a personal access token for agents) or
         the web session cookie. ``request.state.scopes`` says what the caller may do."""
@@ -234,10 +254,13 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
                 user = tokens.authenticate(session, bearer)
             if user is not None:
                 request.state.bearer = bearer
+                request.state.user_id = user.id
             return user
         user = auth_module.session_user(session, request)
         if user is not None and "rv" in request.session:
             request.state.scopes = {"read", "write"}  # a reviewer's demo account has no account-level powers (#345)
+        if user is not None:
+            request.state.user_id = user.id
         return user
 
     def mcp_user(request: Request) -> User | None:

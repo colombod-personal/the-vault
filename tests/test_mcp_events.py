@@ -1,0 +1,196 @@
+"""MCP Events: webhook subscriptions for ChatGPT and dots (``vault/events.py``, docs/mcp-events.md).
+
+Driven the way the host does it, against the twin receiver (``twins/webhook_receiver.py``).
+"""
+
+import base64
+import json
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select, update
+
+from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
+from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
+from twins.mcp_client import McpClient
+from twins.webhook_receiver import CALLBACK
+from vault import events
+from vault.models import Card, Entry, EventSubscription, LegalityChange, utcnow
+
+CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
+SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
+OTHER_SECRET = "whsec_" + base64.b64encode(b"o" * 32).decode()
+
+
+def params(name="deck.changed", secret=SECRET, url=CALLBACK, **extra):
+    return {"name": name, "arguments": {}, "delivery": {"mode": "webhook", "url": url, "secret": secret}, "cursor": None, **extra}
+
+
+@pytest.fixture
+def host(app, universe):
+    """A connected app that may read and write, as ChatGPT asks."""
+    client = McpClient(lambda: TestClient(app), universe.client_hosts.publish())
+    client.connect(write=True, scope="read write")
+    return client
+
+
+@pytest.fixture
+def receiver(universe):
+    universe.webhooks.secrets.append(SECRET)
+    return universe.webhooks
+
+
+def result(res):
+    body = res.json()
+    assert "result" in body, body
+    return body["result"]
+
+
+def error(res):
+    body = res.json()
+    assert "error" in body, body
+    return body["error"]
+
+
+def save_deck(client, name="Deck", text="1 Lightning Bolt\n"):
+    res = client.mcp("tools/call", {"name": "save_deck", "arguments": {"name": name, "text": text}})
+    assert not result(res)["isError"], res.text
+    return result(res)["structuredContent"]
+
+
+def test_both_eras_declare_events_and_list_webhook_only_types(host):
+    for caps in (result(host.modern("server/discover"))["capabilities"], host.initialize({})["capabilities"]):
+        assert caps["events"] == {} and "io.modelcontextprotocol/events" in caps["extensions"]
+    listed = result(host.modern("events/list"))["events"]
+    assert [e["name"] for e in listed] == ["collection.changed", "deck.changed", "legality.changed"]
+    assert all(e["delivery"] == ["webhook"] and e["inputSchema"]["type"] == "object" for e in listed)
+
+
+def test_subscribing_verifies_the_callback_then_a_change_is_delivered_once_and_signed(host, receiver):
+    made = result(host.mcp("events/subscribe", params()))
+    assert made["id"].startswith("sub_") and made["refreshBefore"].endswith("Z") and receiver.verifications == 1
+    assert receiver.events == []
+    deck = save_deck(host)
+    (event,) = receiver.events
+    assert event["name"] == "deck.changed" and event["subscription"] == made["id"]
+    assert event["data"] == {"deck_id": deck["id"], "version_id": int(event["cursor"]), "change": "saved"}
+    refreshed = result(host.modern("events/subscribe", params(cursor=made["cursor"])))
+    assert refreshed["id"] == made["id"] and refreshed["cursor"] == event["cursor"]
+    assert receiver.verifications == 1 and len(receiver.events) == 1  # not asked again, not sent again
+
+
+def test_a_failed_delivery_is_sent_again_and_after_unsubscribe_nothing_is(host, receiver, universe):
+    result(host.mcp("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500, times=2)  # the try and its retry
+    save_deck(host, "First")
+    assert receiver.events == []
+    save_deck(host, "Second", "1 Shock\n")
+    assert [e["data"]["change"] for e in receiver.events] == ["saved", "saved"]
+    result(host.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))
+    result(host.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))  # idempotent
+    save_deck(host, "Third", "1 Opt\n")
+    assert len(receiver.events) == 2
+
+
+def test_a_collection_import_is_an_event_without_the_file_name(host, receiver, app):
+    result(host.mcp("events/subscribe", params("collection.changed")))
+    res = host.mcp("tools/call", {"name": "import_collection_csv", "arguments": {"csv": CSV.decode(), "filename": "private.csv", "confirm": True}})
+    assert not result(res)["isError"], res.text
+    (event,) = receiver.events
+    assert event["name"] == "collection.changed" and set(event["data"]) == {"change_id", "kind", "copies"}
+    assert "private" not in json.dumps(event)
+
+
+def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app):
+    host.mcp("tools/call", {"name": "import_collection_csv", "arguments": {"csv": CSV.decode(), "confirm": True}})
+    result(host.mcp("events/subscribe", params("legality.changed")))
+    with app.state.db.sessions() as db:
+        entry = db.scalar(select(Entry).limit(1))
+        db.merge(Card(scryfall_id=entry.scryfall_id or "owned", oracle_id="mine", name="Owned Card", set_code="x",
+                      collector_number="1", updated_at=utcnow()))
+        db.execute(update(Entry).where(Entry.id == entry.id).values(scryfall_id=entry.scryfall_id or "owned"))
+        for oracle in ("mine", "not-mine"):
+            db.add(LegalityChange(oracle_id=oracle, format="commander", old="legal", new="banned", observed_on=date(2026, 12, 1)))
+        db.commit()
+    result(host.mcp("events/subscribe", params("legality.changed")))  # a refresh sends what the daily job found
+    (event,) = receiver.events
+    assert event["data"]["name"] == "Owned Card" and event["data"]["new"] == "banned" and event["data"]["source"] == "Scryfall"
+
+
+@pytest.mark.parametrize("change, code", [
+    ({"name": "nothing.happens"}, -32023),
+    ({"arguments": {"deck_id": "one"}}, -32602),
+    ({"cursor": "abc"}, -32602),
+    ({"delivery": {"url": "http://receiver.example.com/x", "secret": SECRET}}, -32602),
+    ({"delivery": {"url": "https://127.0.0.1/x", "secret": SECRET}}, -32602),
+    ({"delivery": {"url": CALLBACK, "secret": "hunter2"}}, -32602),
+    ({"delivery": {"url": CALLBACK, "secret": OTHER_SECRET}}, -32015),  # the endpoint does not echo the challenge
+])
+def test_what_is_refused(host, receiver, app, change, code):
+    assert error(host.mcp("events/subscribe", {**params(), **change}))["code"] == code
+    with app.state.db.sessions() as db:
+        assert db.scalar(select(EventSubscription.id)) is None
+
+
+def test_revoking_the_connection_ends_the_subscription(host, receiver, app):
+    result(host.mcp("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        db.execute(update(EventSubscription).values(credential_id=999_999))
+        db.commit()
+        user_id = db.scalar(select(EventSubscription.user_id))
+        assert events.dispatch(db, app.state.webhooks, "test", user_id) == 0
+        assert db.scalar(select(EventSubscription.id)) is None
+
+
+def test_ttl_is_bounded_and_never_infinite(host, receiver):
+    for asked, low, high in ((None, 23, 25), (1, 0, 0.2), (10**15, 23, 25)):
+        made = result(host.mcp("events/subscribe", params(ttlMs=asked)))
+        hours = (__import__("datetime").datetime.fromisoformat(made["refreshBefore"].replace("Z", "+00:00")) - utcnow()) / timedelta(hours=1)
+        assert low <= hours <= high, asked
+
+
+def test_a_private_address_is_never_contacted():
+    sender = events.Sender(resolver=lambda host: ["10.0.0.5"])
+    with pytest.raises(events.Refused):
+        sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}")
+
+
+def test_the_signature_is_standard_webhooks():
+    """The published example of the Standard Webhooks specification."""
+    key = base64.b64decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
+    assert events.sign(key, "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", b'{"test": 2432232314}') == \
+        "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+
+
+def test_nobody_else_can_end_or_read_a_subscription(host, receiver, app, universe):
+    result(host.mcp("events/subscribe", params()))
+    deck = save_deck(host, "Mine")
+    other = McpClient(lambda: TestClient(app), universe.client_hosts.publish())
+    other.connect(write=True, scope="read write", email="other@example.com")
+    result(other.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))  # same key but for the person
+    with app.state.db.sessions() as db:
+        assert len(list(db.scalars(select(EventSubscription)))) == 1
+    receiver.events.clear()
+    watching = {**params(), "arguments": {"deck_id": deck["id"]}}
+    result(other.mcp("events/subscribe", watching))  # someone else's deck id: accepted, and it never fires
+    res = host.mcp("tools/call", {"name": "update_deck", "arguments": {"deck_id": deck["id"], "name": "Mine", "text": "1 Shock\n"}})
+    assert not result(res)["isError"], res.text
+    assert len(receiver.events) == 1  # only the owner's subscription heard it
+
+
+def test_the_export_lists_subscriptions_without_secrets_and_erasure_removes_them(host, receiver, app):
+    import io
+    import zipfile
+
+    from vault import privacy
+    from vault.models import User
+
+    result(host.mcp("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        user = db.scalar(select(User))
+        archive = zipfile.ZipFile(io.BytesIO(privacy.export_archive(db, user)))
+        text = archive.read("event_subscriptions.json").decode()
+        assert CALLBACK in text and SECRET not in text and "secret" not in text
+        assert privacy.purge_user(db, user.id)["event_subscriptions"] == 1
