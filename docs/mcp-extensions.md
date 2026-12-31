@@ -38,7 +38,7 @@ need (`skills/list` is the discovery).
 
 ## Events
 
-`vault/events.py`. Capability `events: {}` (what ChatGPT reads) and `extensions["io.modelcontextprotocol/events"]` (the
+`vault/events.py` (sending: `vault/webhook_sender.py`). Capability `events: {}` (what ChatGPT reads) and `extensions["io.modelcontextprotocol/events"]` (the
 standard). `events/list`, `events/subscribe`, `events/unsubscribe` in both protocol eras.
 
 | Event | Fires when | Read from | Arguments |

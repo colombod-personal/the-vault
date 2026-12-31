@@ -4,23 +4,24 @@ Driven the way the host does it, against the twin receiver (``twins/webhook_rece
 """
 
 import base64
+import io
 import json
 import socket
-import time
 import threading
+import time
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, update
 
 from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
-from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
-from twins.mcp_client import McpClient
+from tests.test_mcp_modern import ok as result
+from tests.test_mcp_oauth import app, make_client, universe  # noqa: F401 - fixtures
 from twins.webhook_receiver import CALLBACK
-from vault import events
+from vault import events, privacy, retention
 from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange, User, utcnow
 
 CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
@@ -33,9 +34,9 @@ def params(name="deck.changed", secret=SECRET, url=CALLBACK, **extra):
 
 
 @pytest.fixture
-def host(app, universe):
+def host(make_client):
     """A connected app that may read and write, as ChatGPT asks."""
-    client = McpClient(lambda: TestClient(app), universe.client_hosts.publish())
+    client = make_client()
     client.connect(write=True, scope="read write")
     return client
 
@@ -46,22 +47,21 @@ def receiver(universe):
     return universe.webhooks
 
 
-def result(res):
-    body = res.json()
-    assert "result" in body, body
-    return body["result"]
-
-
-def error(res):
-    body = res.json()
-    assert "error" in body, body
-    return body["error"]
-
-
 def save_deck(client, name="Deck", text="1 Lightning Bolt\n"):
-    res = client.mcp("tools/call", {"name": "save_deck", "arguments": {"name": name, "text": text}})
-    assert not result(res)["isError"], res.text
-    return result(res)["structuredContent"]
+    out = client.tool("save_deck", name=name, text=text)["result"]
+    assert not out["isError"], out
+    return out["structuredContent"]
+
+
+def import_csv(client, **extra):
+    out = client.tool("import_collection_csv", csv=CSV.decode(), confirm=True, **extra)["result"]
+    assert not out["isError"], out
+
+
+def dispatch(app):
+    """Send what is pending for the one person these tests have, outside any request."""
+    with app.state.db.sessions() as db:
+        return events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, db.scalar(select(User.id)))
 
 
 def test_both_eras_declare_events_and_list_webhook_only_types(host):
@@ -103,15 +103,14 @@ def test_a_failed_delivery_is_sent_again_and_after_unsubscribe_nothing_is(host, 
 
 def test_a_collection_import_is_an_event_without_the_file_name(host, receiver, app):
     result(host.mcp("events/subscribe", params("collection.changed")))
-    res = host.mcp("tools/call", {"name": "import_collection_csv", "arguments": {"csv": CSV.decode(), "filename": "private.csv", "confirm": True}})
-    assert not result(res)["isError"], res.text
+    import_csv(host, filename="private.csv")
     (event,) = receiver.events
     assert event["name"] == "collection.changed" and set(event["data"]) == {"change_id", "kind", "copies"}
     assert "private" not in json.dumps(event)
 
 
 def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app):
-    host.mcp("tools/call", {"name": "import_collection_csv", "arguments": {"csv": CSV.decode(), "confirm": True}})
+    import_csv(host)
     result(host.mcp("events/subscribe", params("legality.changed")))
     with app.state.db.sessions() as db:
         entry = db.scalar(select(Entry).limit(1))
@@ -135,13 +134,14 @@ def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app
     ({"arguments": {"deck_id": 10**12}}, -32602),  # past the column: it would break the query at delivery
     ({"delivery": {"url": CALLBACK + "?" + "a" * 2048, "secret": SECRET}}, -32602),
     ({"cursor": "abc"}, -32602),
+    ({"delivery": {"url": "https://[abc", "secret": SECRET}}, -32602),
     ({"delivery": {"url": "http://receiver.example.com/x", "secret": SECRET}}, -32602),
     ({"delivery": {"url": "https://127.0.0.1/x", "secret": SECRET}}, -32602),
     ({"delivery": {"url": CALLBACK, "secret": "hunter2"}}, -32602),
     ({"delivery": {"url": CALLBACK, "secret": OTHER_SECRET}}, -32015),  # the endpoint does not echo the challenge
 ])
 def test_what_is_refused(host, receiver, app, change, code):
-    assert error(host.mcp("events/subscribe", {**params(), **change}))["code"] == code
+    assert host.mcp("events/subscribe", {**params(), **change}).json()["error"]["code"] == code
     with app.state.db.sessions() as db:
         assert db.scalar(select(EventSubscription.id)) is None
 
@@ -151,8 +151,8 @@ def test_revoking_the_connection_ends_the_subscription(host, receiver, app):
     with app.state.db.sessions() as db:
         db.execute(update(EventSubscription).values(credential_id=999_999))
         db.commit()
-        user_id = db.scalar(select(EventSubscription.user_id))
-        assert events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id) == 0
+    assert dispatch(app) == 0
+    with app.state.db.sessions() as db:
         assert db.scalar(select(EventSubscription.id)) is None
 
 
@@ -176,10 +176,10 @@ def test_the_signature_is_standard_webhooks():
         "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
 
 
-def test_nobody_else_can_end_or_read_a_subscription(host, receiver, app, universe):
+def test_nobody_else_can_end_or_read_a_subscription(host, receiver, app, make_client):
     result(host.mcp("events/subscribe", params()))
     deck = save_deck(host, "Mine")
-    other = McpClient(lambda: TestClient(app), universe.client_hosts.publish())
+    other = make_client()
     other.connect(write=True, scope="read write", email="other@example.com")
     result(other.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))  # same key but for the person
     with app.state.db.sessions() as db:
@@ -187,18 +187,11 @@ def test_nobody_else_can_end_or_read_a_subscription(host, receiver, app, univers
     receiver.events.clear()
     watching = {**params(), "arguments": {"deck_id": deck["id"]}}
     result(other.mcp("events/subscribe", watching))  # someone else's deck id: accepted, and it never fires
-    res = host.mcp("tools/call", {"name": "update_deck", "arguments": {"deck_id": deck["id"], "name": "Mine", "text": "1 Shock\n"}})
-    assert not result(res)["isError"], res.text
+    assert not host.tool("update_deck", deck_id=deck["id"], name="Mine", text="1 Shock\n")["result"]["isError"]
     assert len(receiver.events) == 1  # only the owner's subscription heard it
 
 
 def test_the_export_lists_subscriptions_without_secrets_and_erasure_removes_them(host, receiver, app):
-    import io
-    import zipfile
-
-    from vault import privacy
-    from vault.models import User
-
     result(host.mcp("events/subscribe", params()))
     with app.state.db.sessions() as db:
         user = db.scalar(select(User))
@@ -223,10 +216,8 @@ def test_an_event_given_up_on_takes_spaced_tries_and_the_next_refresh_says_so(ho
         with app.state.db.sessions() as db:
             row = db.scalar(select(EventSubscription))
             assert row.attempts == n - 1 and row.retry_after is not None
-            user_id = row.user_id
         wait_over(app)
-        with app.state.db.sessions() as db:
-            assert events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id) == 0
+        assert dispatch(app) == 0
     made = result(host.mcp("events/subscribe", params()))
     assert made["truncated"] is True and receiver.events == []
     assert result(host.mcp("events/subscribe", params()))["truncated"] is False
@@ -246,7 +237,7 @@ def test_the_limit_holds_when_others_subscribe_while_the_endpoint_is_verified(ho
             db.commit()
 
     monkeypatch.setattr(events, "_verify", verify_while_another_lands)
-    assert error(host.mcp("events/subscribe", params()))["code"] == -32025
+    assert host.mcp("events/subscribe", params()).json()["error"]["code"] == -32025
 
 
 def test_a_change_still_being_written_is_waited_for_not_skipped(host, receiver, app):
@@ -260,13 +251,8 @@ def test_a_change_still_being_written_is_waited_for_not_skipped(host, receiver, 
     with app.state.db.sessions() as db:
         db.add(DeckVersion(deck_id=other["id"], text="1 Duress\n", fingerprint="f2", source="edited", created_at=utcnow()))
         db.commit()
-        user_id = db.scalar(select(User.id))
 
-    def send():
-        with app.state.db.sessions() as db:
-            events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
-
-    sending = threading.Thread(target=send)
+    sending = threading.Thread(target=dispatch, args=(app,))
     sending.start()
     sending.join(0.5)
     assert sending.is_alive() and receiver.events == []
@@ -318,11 +304,7 @@ def test_a_deck_still_being_created_is_waited_for_too(host, receiver, app):
         db.add(DeckVersion(deck_id=deck["id"], text="1 Duress\n", fingerprint="f2", source="edited", created_at=utcnow()))
         db.commit()
 
-    def send():
-        with app.state.db.sessions() as db:
-            events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
-
-    sending = threading.Thread(target=send)
+    sending = threading.Thread(target=dispatch, args=(app,))
     sending.start()
     sending.join(0.5)
     assert sending.is_alive() and receiver.events == []
@@ -349,7 +331,7 @@ def test_a_ban_from_before_the_card_was_owned_is_not_news(host, receiver, app):
         db.add(LegalityChange(oracle_id="later", format="commander", old="legal", new="banned", observed_on=date(2026, 12, 1)))
         db.commit()
     result(host.mcp("events/subscribe", params("legality.changed")))  # checked while not owned: passed over
-    host.mcp("tools/call", {"name": "import_collection_csv", "arguments": {"csv": CSV.decode(), "confirm": True}})
+    import_csv(host)
     with app.state.db.sessions() as db:
         entry = db.scalar(select(Entry).limit(1))
         db.merge(Card(scryfall_id="later-print", oracle_id="later", name="Bought Later", set_code="x", collector_number="1",
@@ -361,8 +343,6 @@ def test_a_ban_from_before_the_card_was_owned_is_not_news(host, receiver, app):
 
 
 def test_expired_subscriptions_are_deleted_by_the_daily_job(host, receiver, app):
-    from vault import retention
-
     result(host.mcp("events/subscribe", params()))
     with app.state.db.sessions() as db:
         db.execute(update(EventSubscription).values(expires_at=utcnow() - timedelta(seconds=1)))
@@ -423,8 +403,7 @@ def test_unsubscribing_while_a_batch_goes_out_stops_the_rest(host, receiver, app
         return answer
 
     monkeypatch.setattr(app.state.webhooks, "post", post_then_unsubscribe)
-    with app.state.db.sessions() as db:
-        events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
+    dispatch(app)
     assert len(receiver.events) == 1
 
 
@@ -447,8 +426,7 @@ def test_a_long_import_does_not_hold_a_save_for_every_subscription(host, receive
     writer.add(Import(user_id=user_id, filename="x.csv", source="x", rows=0, copies=0))
     writer.flush()
     started = time.monotonic()
-    with app.state.db.sessions() as db:
-        events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
+    dispatch(app)
     assert time.monotonic() - started < 4  # one short wait, not one for each subscription
     writer.rollback()
     writer.close()

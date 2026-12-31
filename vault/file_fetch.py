@@ -171,6 +171,17 @@ def host_allowed(host: str, hosts: tuple[str, ...]) -> bool:
     return any(host == entry or host.endswith("." + entry) for entry in hosts)
 
 
+def public_addresses(resolver, host: str) -> list[str]:
+    """The host's addresses, or ``Refused`` unless it resolves and every one of them is public."""
+    try:
+        found = resolver(host)
+    except OSError:
+        raise Refused("host does not resolve", host=_host_for_log(host)) from None
+    if not found or not all(public_address(a) for a in found):
+        raise Refused("host resolves to a non-public address", kind="cannot_hand_over", host=_host_for_log(host))
+    return list(found)
+
+
 def check_url(url: str, hosts: tuple[str, ...]) -> str:
     """The host name of an address that may be fetched, or ``Refused``. Pure: nothing is resolved or contacted."""
     bad = Refused("address is not an acceptable https address", kind="cannot_hand_over")
@@ -245,15 +256,6 @@ class FileFetcher:
     def host_of(self, url: str) -> str:
         return check_url(url, self.hosts)
 
-    def addresses(self, host: str) -> list[str]:
-        try:
-            found = self.resolver(host)
-        except OSError:
-            raise Refused("host does not resolve", host=_host_for_log(host)) from None
-        if not found or not all(public_address(a) for a in found):
-            raise Refused("host resolves to a non-public address", kind="cannot_hand_over", host=_host_for_log(host))
-        return list(found)
-
     # -- the fetch itself --------------------------------------------------------------------------------------------
 
     def fetch(self, handoff: Handoff) -> Fetched:
@@ -289,7 +291,7 @@ class FileFetcher:
         url = handoff.url
         for hop in range(MAX_REDIRECTS + 1):
             host = self.host_of(url) if hop == 0 else self._redirect_host(url)
-            found = self.addresses(host)
+            found = public_addresses(self.resolver, host)
             result = self._get(url, host, found, deadline, handoff)
             if isinstance(result, Fetched):
                 return result

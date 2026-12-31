@@ -5,14 +5,9 @@ import hashlib
 import yaml
 
 from tests.test_mcp_apps_capability import host, settings  # noqa: F401 - fixtures
+from tests.test_mcp_modern import ok as result
 from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
 from vault import mcp_skills
-
-
-def result(res):
-    body = res.json()
-    assert "result" in body, body
-    return body["result"]
 
 
 def test_the_extension_is_declared_in_both_eras(host):

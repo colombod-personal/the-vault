@@ -931,8 +931,8 @@ def file_intake_call_fields(tool: Tool, args: dict, headers, settings) -> dict:
             "user_agent": _product_tokens(headers.get("user-agent")), "compact": compact, "apps_ui": apps_ui}
 
 
-def _rpc_error(id_, code: int, message: str) -> dict:
-    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
+def _rpc_error(id_, code: int, message: str, data: dict | None = None) -> dict:
+    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message, **({"data": data} if data else {})}}
 
 
 def _result(id_, result: dict) -> dict:
