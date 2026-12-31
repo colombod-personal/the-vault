@@ -60,6 +60,8 @@ Choices, and why:
   is passed over, not delivered when the card is added. So a legality change found by the daily job arrives at the next refresh (at most 24 hours; 1 hour by default) or change.
 - **Limits**: 10 subscriptions a person; lifetime 1 hour by default, 5 minutes to 24 hours, never unlimited; 30 subscribe calls
   a minute; about 8 seconds of delivery added to a change, at most; 8 sends at once across everyone.
+- Events are a nudge to read again, not a history: a change whose row is removed before it is sent (a deck's versions past
+  the newest 20, imports cleared by a collection reset) is not sent, and `truncated` does not say so.
 - A deck deleted is not an event, and a `deck.changed` a dot caused itself is delivered too: an instruction that edits decks on
   `deck.changed` can loop.
 

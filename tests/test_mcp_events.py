@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
 from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
@@ -123,12 +123,15 @@ def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app
         db.commit()
     result(host.mcp("events/subscribe", params("legality.changed")))  # a refresh sends what the daily job found
     (event,) = receiver.events
-    assert event["data"]["name"] == "Owned Card" and event["data"]["new"] == "banned" and event["data"]["source"] == "Scryfall"
+    assert event["data"]["name"] == "Owned Card" and event["data"]["new"] == "banned"
+    (block,) = event["data"]["provenance"]
+    assert block["kind"] == "computed" and block["inputs"][0]["source"] == "Scryfall" and "Fan Content" in block["notice"]
 
 
 @pytest.mark.parametrize("change, code", [
     ({"name": "nothing.happens"}, -32023),
     ({"arguments": {"deck_id": "one"}}, -32602),
+    ({"arguments": {"deck_id": None}}, -32602),
     ({"arguments": {"deck_id": 10**12}}, -32602),  # past the column: it would break the query at delivery
     ({"delivery": {"url": CALLBACK + "?" + "a" * 2048, "secret": SECRET}}, -32602),
     ({"cursor": "abc"}, -32602),
@@ -398,3 +401,36 @@ def test_a_receiver_that_drips_its_headers_gives_its_slot_back():
     done.set()
     server.close()
     assert free == events.MAX_CONCURRENT_SENDS
+
+
+def test_unsubscribing_while_a_batch_goes_out_stops_the_rest(host, receiver, app, monkeypatch):
+    result(host.mcp("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        user_id = db.scalar(select(User.id))
+        deck = Deck(user_id=user_id, name="Two changes", text="1 Opt\n")
+        db.add(deck)
+        db.flush()
+        for n, text in enumerate(("1 Opt\n", "1 Shock\n")):
+            db.add(DeckVersion(deck_id=deck.id, text=text, fingerprint=f"f{n}", source="edited", created_at=utcnow()))
+        db.commit()
+    real = app.state.webhooks.post
+
+    def post_then_unsubscribe(*args, **kwargs):
+        answer = real(*args, **kwargs)
+        with app.state.db.sessions() as db:
+            db.execute(delete(EventSubscription))
+            db.commit()
+        return answer
+
+    monkeypatch.setattr(app.state.webhooks, "post", post_then_unsubscribe)
+    with app.state.db.sessions() as db:
+        events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
+    assert len(receiver.events) == 1
+
+
+@pytest.mark.parametrize("status", [410, 413])
+def test_an_event_the_receiver_refuses_for_good_is_reported_as_missing(host, receiver, status):
+    result(host.mcp("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=status)
+    save_deck(host, "Refused")
+    assert result(host.mcp("events/subscribe", params()))["truncated"] is True and receiver.events == []

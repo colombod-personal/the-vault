@@ -32,7 +32,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
-from . import locks, oauth_server, tokens
+from . import catalog_queries, locks, oauth_server, tokens
+from . import provenance as prov
 from .api.schemas import MAX_ID
 from .file_fetch import Refused, check_url, public_address, system_resolver
 from .models import (EVENT_WRITES_LOCK, AccessToken, Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange,
@@ -159,9 +160,12 @@ def _legality(db: Session, user_id: int, arguments: dict, position: int) -> list
     found = []
     for change, name in db.execute(query.order_by(LegalityChange.id).limit(BATCH)):
         day: date = change.observed_on
+        source = prov.computed("legality change log: the Vault compared Scryfall's legalities between daily loads",
+                               catalog_queries.provenance_for(db, "oracle_cards"), as_of=day)
         found.append(Occurrence(change.id, f"{day.isoformat()}T00:00:00Z", {
             "oracle_id": change.oracle_id, "name": name, "format": change.format, "old": change.old or "not_legal",
-            "new": change.new or "not_legal", "observed_on": day.isoformat(), "source": "Scryfall"}))
+            "new": change.new or "not_legal", "observed_on": day.isoformat(),
+            "provenance": [source.model_dump(exclude_none=True)]}))
     return found
 
 
@@ -180,7 +184,7 @@ TYPES: dict[str, EventType] = {t.name: t for t in (
               "(from Scryfall's card data, checked daily; delivered at the next refresh or change). Optionally for one format.",
               {"format": {**STRING, "description": "A format as Scryfall names it, such as commander or modern."}},
               {"oracle_id": STRING, "name": STRING, "format": STRING, "old": STRING, "new": STRING, "observed_on": STRING,
-               "source": STRING}, _legality_head, _legality, passes=True),
+               "provenance": {"type": "array", "items": {"type": "object"}}}, _legality_head, _legality, passes=True),
 )}
 
 
@@ -386,6 +390,8 @@ def _request(params: dict, valid: Callable) -> tuple[EventType, dict, str, dict]
     if kind is None:
         raise EventError(-32023, "NotFound: unknown event name (events/list names them)", {"kind": "event"})
     why = valid(kind.descriptor()["inputSchema"], arguments, "arguments")
+    if not why and any(value is None for value in arguments.values()):  # it would filter on "is null" and never match
+        why = "leave an argument out rather than sending null"
     if why:
         raise EventError(-32602, f"Invalid params: {why}")
     if not isinstance(delivery, dict) or delivery.get("mode", "webhook") != "webhook":
@@ -527,6 +533,15 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
     head = kind.head(db, user_id) if kind.passes else None  # read first: what is added meanwhile stays ahead
     pending = kind.after(db, user_id, row.arguments, position)
     db.commit()  # no lock and no connection held while the endpoint answers
+    def live() -> bool:
+        """Asked before every POST: unsubscribing or disconnecting while a batch goes out stops the rest of it."""
+        db.expire_all()
+        current = db.get(EventSubscription, ident)
+        on = (current is not None and _aware(current.expires_at) > _now()
+              and Credential(current.credential_kind, current.credential_id).alive(db, user_id))
+        db.commit()
+        return on
+
     for item in pending:
         left = BUDGET_SECONDS - (time.monotonic() - started)
         if left < MIN_SEND_SECONDS:
@@ -535,8 +550,8 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
         body = json.dumps({"eventId": event_id, "name": kind.name, "timestamp": item.timestamp, "data": item.data,
                            "cursor": str(item.position)}, separators=(",", ":"), ensure_ascii=False).encode()
         try:
-            status = _attempt(sender, url, ident, keys, event_id, body, min(left, TIMEOUT_SECONDS))
-        except Busy:
+            status = _attempt(sender, url, ident, keys, event_id, body, min(left, TIMEOUT_SECONDS), live)
+        except (Busy, Ended):
             break
         accepted = status is not None and 200 <= status < 300
         values = {"cursor": item.position, "attempts": 0, "retry_after": None}
@@ -545,7 +560,8 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
             if attempts < GIVE_UP_AFTER:
                 _save(db, ident, attempts=attempts, retry_after=_now() + min(RETRY_AFTER * 2 ** (attempts - 1), RETRY_AT_MOST))
                 break
-            values["skipped"] = True  # the next refresh says so: truncated
+        if not accepted:
+            values["skipped"] = True  # dropped for good: the next refresh says so (truncated)
         sent += accepted
         attempts = 0
         _save(db, ident, **values)
@@ -555,10 +571,16 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
     return sent
 
 
-def _attempt(sender, url, ident, keys, event_id, body, timeout) -> int | None:
+class Ended(Exception):
+    """The subscription or its connection ended while its events were going out."""
+
+
+def _attempt(sender, url, ident, keys, event_id, body, timeout, live: Callable[[], bool]) -> int | None:
     """One delivery, with one quick retry for a failure that may pass."""
     status = None
     for again in (False, True):
+        if not live():
+            raise Ended
         try:
             status, _ = sender.post(url, ident, keys, event_id, body, timeout / 2)
         except Busy:
