@@ -267,8 +267,9 @@ def build_router(get_db, current_user, optional_user, settings, verifier: Native
         if body.confirm != DELETE_CONFIRMATION:
             raise HTTPException(400, f'Send {{"confirm": "{DELETE_CONFIRMATION}"}} to delete your account')
         require_live_session(db, request, user.id)  # "Sign out everywhere" may have ended this session since it was authenticated (#347)
-        events.end_all(db, request.app.state.webhooks, request.app.state.settings.session_secret, user.id)
+        targets = events.ending(db, request.app.state.settings.session_secret, user.id)
         removed = purge_user(db, user.id)
+        events.notify_ended(request.app.state.webhooks, targets, user.id)
         request.session.clear()
         return {"deleted": True, "removed": removed}
 

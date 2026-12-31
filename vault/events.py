@@ -42,6 +42,7 @@ MAX_SUBSCRIPTIONS = 10  # per person
 DEFAULT_TTL = timedelta(hours=1)
 MIN_TTL, MAX_TTL = timedelta(minutes=5), timedelta(hours=24)  # no subscription without an end
 SUBSCRIBES_A_MINUTE = 30
+VERIFICATIONS_PER_HOST, VERIFICATIONS_PER_HOST_ALL = 10, 600  # a minute, per account and across accounts
 BATCH = 20  # events per subscription per dispatch
 BUDGET_SECONDS = 8.0  # for one person's dispatch: a slow receiver must not hold a write request for long
 GIVE_UP_AFTER = 5  # attempts at one event, spaced out by RETRY_AFTER (7.5 minutes in all), before it is abandoned
@@ -328,7 +329,10 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
                                                             EventSubscription.url == url).limit(1)) is not None
     db.commit()  # no connection held while the endpoint answers
     if not verified:
-        if hit(db, f"events-host:{host}"[:64], int(time.time() // 60)) > SUBSCRIBES_A_MINUTE:
+        # per account, so one cannot use up a shared callback host for everyone; and a ceiling across accounts against flooding
+        key_of_host, minute = hashlib.sha256(host.encode()).hexdigest()[:24], int(time.time() // 60)
+        if (hit(db, f"events-host:{user_id}:{key_of_host}", minute) > VERIFICATIONS_PER_HOST
+                or hit(db, f"events-host:{key_of_host}", minute) > VERIFICATIONS_PER_HOST_ALL):
             db.commit()
             raise EventError(EXHAUSTED, "ResourceExhausted: too many verifications for this host", {"limit": "rate"})
         db.commit()
@@ -338,7 +342,7 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
     if cursor is not None and max_age is not None:
         floor = kind.head(db, user_id, now - timedelta(milliseconds=min(max_age, 10**12)))
     gone = False
-    if cursor is not None and not kind.passes and 0 < int(cursor) <= head:
+    if cursor is not None and not kind.passes and int(cursor) > 0:
         at = kind.after(db, user_id, {}, int(cursor) - 1)
         gone = not at or at[0].position != int(cursor)
     db.commit()
@@ -497,14 +501,19 @@ def _terminate(sender: Sender, url: str, ident: str, keys: list[bytes], type_gon
     return True
 
 
-def end_all(db: Session, sender: Sender, server_secret: str, user_id: int) -> None:
-    """The account is about to be erased: tell each endpoint first."""
+def ending(db: Session, server_secret: str, user_id: int) -> list[tuple[str, str, bytes]]:
+    """What to tell once the account is gone. A read only: the caller holds the account lock until it has erased."""
     rows = db.scalars(select(EventSubscription).where(EventSubscription.user_id == user_id)).all()
-    ending = [(r.url, r.id, _open(server_secret, r.secret)) for r in rows]
-    db.commit()
-    for url, ident, key in ending:
-        if key:
-            _terminate(sender, url, ident, [key], False, user_id)
+    return [(r.url, r.id, key) for r in rows if (key := _open(server_secret, r.secret))]
+
+
+def notify_ended(sender: Sender, targets: list[tuple[str, str, bytes]], user_id: int) -> None:
+    """After the erasure was committed: tell each endpoint, within the usual budget."""
+    started = time.monotonic()
+    for url, ident, key in targets:
+        if BUDGET_SECONDS - (time.monotonic() - started) < MIN_SEND_SECONDS:
+            break
+        _terminate(sender, url, ident, [key], False, user_id)
 
 
 def _save(db: Session, ident: str, **values) -> None:

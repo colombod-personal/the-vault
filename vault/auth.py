@@ -806,6 +806,7 @@ def build_router(auth: Auth, get_db) -> APIRouter:
             raise HTTPException(403, "The demo account's sessions can't be ended from here")
         gone = end_other_sessions(db, user, request)
         db.commit()
+        request.state.user_id = user.id  # vault.app tells the event endpoints of what was just removed
         return {"ok": True, **gone}
 
     @router.post("/dev-login")

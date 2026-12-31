@@ -457,15 +457,19 @@ def test_a_long_import_does_not_hold_a_save_for_every_subscription(host, receive
     assert deck["id"]
 
 
-@pytest.mark.parametrize("how", ["oauth revoke", "account deletion", "read scope lost"])
+@pytest.mark.parametrize("how", ["oauth revoke", "sign_out tool", "account deletion", "read scope lost"])
 def test_losing_access_ends_the_subscription_with_a_terminated_notice(host, receiver, app, how):
     result(host.modern("events/subscribe", params()))
     if how == "oauth revoke":
         res = host.api.post("/oauth/revoke", data={"token": host.tokens["refresh_token"], "client_id": host.client_id})
         assert res.status_code == 200
+    elif how == "sign_out tool":
+        assert host.tool("sign_out", confirm=True)["result"]["structuredContent"]["signed_out"] is True
     elif how == "account deletion":
         with app.state.db.sessions() as db:
-            events.end_all(db, app.state.webhooks, app.state.settings.session_secret, db.scalar(select(User.id)))
+            user_id = db.scalar(select(User.id))
+            targets = events.ending(db, app.state.settings.session_secret, user_id)
+        events.notify_ended(app.state.webhooks, targets, user_id)
     else:
         with app.state.db.sessions() as db:
             db.execute(update(OAuthGrant).values(access_scopes="write"))
@@ -490,3 +494,49 @@ def test_a_cursor_whose_row_is_gone_says_events_were_skipped(host, receiver, app
         db.commit()
     save_deck(host, "Later", "1 Shock\n")
     assert result(host.modern("events/subscribe", params(cursor=made["cursor"])))["truncated"] is True
+
+
+def test_a_stalled_lookup_keeps_counting_against_its_account():
+    """The caller gives up at the deadline; the worker still holds a slot, so the account still has it."""
+    release = threading.Event()
+    sender = events.Sender(resolver=lambda host: release.wait(10) and [])
+    post = lambda owner: sender.post("https://slow.example.com/h", "sub_x", [b"k" * 32], "msg_1", b"{}", 0.1, owner=owner)
+    for _ in range(2):
+        with pytest.raises(httpx.ReadTimeout):
+            post(1)
+    with pytest.raises(events.NotSent):
+        post(1)
+    with pytest.raises(httpx.ReadTimeout):
+        post(2)  # someone else still has slots
+    release.set()
+
+
+def test_one_account_cannot_use_up_a_shared_callback_host(host, receiver, make_client):
+    for n in range(events.VERIFICATIONS_PER_HOST + 1):
+        host.modern("events/subscribe", params(secret=OTHER_SECRET, url=f"{CALLBACK}?n={n}"))
+    other = make_client()
+    other.connect(write=True, scope="read write", email="other@example.com")
+    result(other.modern("events/subscribe", params()))
+
+
+def test_sign_out_everywhere_tells_the_endpoint(host, receiver, app):
+    result(host.modern("events/subscribe", params()))
+    res = host.browser.post("/api/auth/sign-out-others", headers={"Origin": app.state.settings.base_url})
+    assert res.status_code == 200, res.text
+    assert len(receiver.terminated) == 1
+
+
+def test_account_deletion_tells_the_endpoint_only_after_the_erasure(host, receiver, app, monkeypatch):
+    """Nothing may commit between the session check and the erasure (#347), so no notice goes out before it."""
+    result(host.modern("events/subscribe", params()))
+    real, seen = app.state.webhooks.post, []
+
+    def post(*args, **kwargs):
+        with app.state.db.sessions() as db:
+            seen.append(db.scalar(select(User.id)))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.webhooks, "post", post)
+    res = host.browser.request("DELETE", "/api/v1/me", json={"confirm": "DELETE"}, headers={"Origin": app.state.settings.base_url})
+    assert res.status_code == 200, res.text
+    assert seen == [None] and len(receiver.terminated) == 1

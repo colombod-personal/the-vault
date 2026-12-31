@@ -108,9 +108,10 @@ def request(method: str, url: str, host: str, found: list[str] | None, read: Cal
     raise failure
 
 
-def bounded(work: Callable, seconds: float, slots: threading.Semaphore, name: str, cut: Callable = lambda: None):
+def bounded(work: Callable, seconds: float, slots: threading.Semaphore, name: str, cut: Callable | None = None,
+            done: Callable = lambda: None):
     """``work()`` in a worker the caller waits on for at most ``seconds``, DNS lookup included, however slowly the other end
-    drips; at most as many at once as ``slots`` allows. ``cut`` ends the connection of a worker that is out of time (without
+    drips; at most as many at once as ``slots`` allows. ``done`` runs when the worker ends, however long after the caller. ``cut`` ends the connection of a worker that is out of time (without
     it the worker ends at its own timeouts and gives its slot back then)."""
     if not slots.acquire(blocking=False):
         raise Busy()
@@ -123,13 +124,15 @@ def bounded(work: Callable, seconds: float, slots: threading.Semaphore, name: st
             outcome["error"] = exc
         finally:
             slots.release()
+            done()
 
     worker = threading.Thread(target=run, daemon=True, name=name)
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
-        cut()
-        worker.join(0.5)
+        if cut:
+            cut()
+            worker.join(0.5)
         raise TooSlow()  # whatever ending the connection raised in the worker, it was too slow
     if "error" in outcome:
         raise outcome["error"]

@@ -62,6 +62,10 @@ READ_ONLY_POSTS = {"/api/v1/decks/parse", "/api/v1/imports/preview", "/api/v1/de
                    "/api/v1/agent/sign-out"}
 
 
+# read-only POSTs that end a connection: its event endpoints are told (vault.events)
+REVOCATIONS = ("/api/v1/auth/revoke", "/api/v1/agent/sign-out")
+
+
 def is_write(method: str, path: str) -> bool:
     """Whether a request needs the write scope: an unsafe method, unless it is a POST at exactly one of READ_ONLY_POSTS (method-aware:
     a PUT, PATCH or DELETE at one of those paths, a trailing slash or any other path is still a write)."""
@@ -230,7 +234,7 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
         response = await call_next(request)
         user_id = getattr(request.state, "user_id", None)
         if user_id and request.url.path != mcp.PATH and response.status_code < 300 and (
-                is_write(request.method, request.url.path) or request.url.path == "/api/v1/auth/revoke"):
+                is_write(request.method, request.url.path) or request.url.path in REVOCATIONS):
             await run_in_threadpool(send_events, user_id)
         return response
 
