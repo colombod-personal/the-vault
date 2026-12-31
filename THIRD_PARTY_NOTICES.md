@@ -27,6 +27,7 @@ These are installed as dependencies; none of their code is copied into this repo
 | certifi | MPL-2.0 | CA certificates for HTTPS (unmodified) |
 | ItsDangerous | BSD-3-Clause | signed session cookies |
 | python-multipart | Apache-2.0 | file uploads |
+| PyYAML | MIT | reads the header of each skill file served over MCP |
 | typing-extensions | PSF-2.0 | Python typing backports |
 
 Development and test only (not deployed): pytest (MIT), uvicorn (BSD-3-Clause), Playwright

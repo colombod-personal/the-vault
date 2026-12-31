@@ -486,6 +486,8 @@ def dispatch(db: Session, sender: Sender, server_secret: str, user_id: int) -> i
     idents = list(db.scalars(select(EventSubscription.id).where(EventSubscription.user_id == user_id,
                                                                 EventSubscription.expires_at > now)
                              .order_by(EventSubscription.created_at).limit(MAX_SUBSCRIPTIONS)))
+    if not idents:
+        return 0  # most people: one read, nothing else
     db.commit()
     for ident in idents:
         try:
