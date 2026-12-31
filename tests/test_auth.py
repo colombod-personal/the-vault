@@ -1,5 +1,7 @@
 import pytest
 import base64
+from types import SimpleNamespace
+
 import pytest
 import hashlib
 import hmac
@@ -55,7 +57,8 @@ def test_hidden_providers_stay_enabled_but_are_not_offered():
 
 
 def _request():
-    scope = {"type": "http", "session": {}, "method": "GET", "headers": []}
+    app = SimpleNamespace(state=SimpleNamespace(settings=SimpleNamespace(session_secret="test"), webhooks=None))
+    scope = {"type": "http", "session": {}, "method": "GET", "headers": [], "app": app}
     return Request(scope)
 
 

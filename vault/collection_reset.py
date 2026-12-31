@@ -33,7 +33,7 @@ from . import importer, merge
 from .collection_view import CollectionView
 from .importer import ImportOptions
 from .models import (Bucket, BucketBaseline, Card, CardAnnotation, CollectionBaseline, Entry, Import, ResetSnapshot, TagAssignment,
-                     User, utcnow)
+                     User, utcnow, event_rows_removed)
 from .prices import compute_values
 
 SNAPSHOT_DAYS = 7  # how long the undo lasts
@@ -287,6 +287,8 @@ def apply(db: Session, user: User, options: ResetOptions, confirmation: str, sec
     imp.kind, imp.source, imp.app = "reset", "reset", (label or None) and label[:200]
     removed = seen["removes"]
     if not options.keep_history:
+        gone = db.scalars(select(Import.id).where(Import.user_id == user.id, Import.id != imp.id)).all()
+        event_rows_removed(db, user.id, "collection.changed", gone)
         history_removed = db.execute(delete(Import).where(Import.user_id == user.id, Import.id != imp.id)
                                      .execution_options(synchronize_session=False)).rowcount or 0
     summary = {"scope": scope.name if scope else "the whole inventory", "bucket_id": scope.id if scope else None,

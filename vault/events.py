@@ -23,7 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -32,7 +32,7 @@ from . import provenance as prov
 from .api.schemas import MAX_ID
 from .file_fetch import Refused
 from .models import (EVENT_WRITES_LOCK, AccessToken, Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange,
-                     OAuthGrant, utcnow)
+                     OAuthGrant, User, utcnow)
 from .ratelimit import hit
 from .webhook_sender import MAX_CONCURRENT_SENDS, TIMEOUT_SECONDS, NotSent, Sender, sign  # noqa: F401 - part of this module's face
 
@@ -45,6 +45,7 @@ SUBSCRIBES_A_MINUTE = 30
 VERIFICATIONS_PER_HOST, VERIFICATIONS_PER_HOST_ALL = 10, 600  # a minute, per account and across accounts
 BATCH = 20  # events per subscription per dispatch
 BUDGET_SECONDS = 8.0  # for one person's dispatch: a slow receiver must not hold a write request for long
+STOP_AFTER = 3  # failures in a row in one dispatch: the endpoint is down, the rest waits
 GIVE_UP_AFTER = 5  # attempts at one event, spaced out by RETRY_AFTER (7.5 minutes in all), before it is abandoned
 RETRY_AFTER = timedelta(seconds=30)  # doubled after each failure
 MIN_SEND_SECONDS = 1.0  # less of the budget than this left: don't start a send that would be counted as the receiver's failure
@@ -310,7 +311,12 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
     if max_age is not None and not (type(max_age) is int and max_age >= 0):
         raise EventError(-32602, "Invalid params: maxAgeMs must be a number of milliseconds")
     ttl, now = _ttl(params), utcnow()
-    if hit(db, f"events:{user_id}", int(time.time() // 60)) > SUBSCRIBES_A_MINUTE:
+    minute = int(time.time() // 60)
+
+    def counted(*of: object) -> int:  # under a keyed hash, so the counters name no one
+        return hit(db, hmac.new(server_secret.encode(), repr(("events", *of)).encode(), "sha256").hexdigest(), minute)
+
+    if counted(user_id) > SUBSCRIBES_A_MINUTE:
         db.commit()
         raise EventError(EXHAUSTED, "ResourceExhausted: too many subscribe calls, try again in a minute", {"limit": "rate"})
     db.execute(delete(EventSubscription).where(EventSubscription.user_id == user_id, EventSubscription.expires_at <= now))
@@ -330,9 +336,7 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
     db.commit()  # no connection held while the endpoint answers
     if not verified:
         # per account, so one cannot use up a shared callback host for everyone; and a ceiling across accounts against flooding
-        key_of_host, minute = hashlib.sha256(host.encode()).hexdigest()[:24], int(time.time() // 60)
-        if (hit(db, f"events-host:{user_id}:{key_of_host}", minute) > VERIFICATIONS_PER_HOST
-                or hit(db, f"events-host:{key_of_host}", minute) > VERIFICATIONS_PER_HOST_ALL):
+        if counted(user_id, host) > VERIFICATIONS_PER_HOST or counted("everyone", host) > VERIFICATIONS_PER_HOST_ALL:
             db.commit()
             raise EventError(EXHAUSTED, "ResourceExhausted: too many verifications for this host", {"limit": "rate"})
         db.commit()
@@ -347,8 +351,10 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
         gone = not at or at[0].position != int(cursor)
     db.commit()
     locks.lock_account(db, user_id)  # one at a time from here to the commit: the count holds, whatever ran meanwhile
+    if db.scalar(select(User.id).where(User.id == user_id)) is None:
+        raise EventError(FORBIDDEN, "Forbidden: this account was deleted")
     full()
-    row = db.get(EventSubscription, ident)
+    row = db.get(EventSubscription, ident, with_for_update=True, populate_existing=True)
     truncated = False
     if row is None:
         start = head if cursor is None else min(int(cursor), head)
@@ -360,7 +366,7 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
         truncated = row.skipped
         old = _open(server_secret, row.secret)
         if old != key:  # a new key may be the repair: try again from the start
-            row.attempts, row.retry_after = 0, None
+            row.failed = {p: [0, 0, before] for p, (_, _, before) in row.failed.items()}
             if old is not None:
                 row.previous_secret, row.previous_until = row.secret, now + ROTATION_GRACE
     row.secret = _box(server_secret).encrypt(key)
@@ -369,7 +375,11 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
     refresh_before = row.expires_at
     db.commit()
     dispatch(db, sender, server_secret, user_id)  # what is waiting and due
-    position = db.scalar(select(EventSubscription.cursor).where(EventSubscription.id == ident))
+    left = db.get(EventSubscription, ident, with_for_update=True, populate_existing=True)
+    position = _watermark(left.cursor, left.failed) if left else None
+    if left and left.skipped:
+        truncated, left.skipped = True, False
+    db.commit()
     return {"resultType": "complete", "id": ident, "refreshBefore": _iso(refresh_before),
             "cursor": None if position is None else str(position), "truncated": truncated}
 
@@ -393,6 +403,12 @@ def _open(server_secret: str, sealed: bytes) -> bytes | None:
         return _box(server_secret).decrypt(sealed)
     except InvalidToken:
         return None
+
+
+def _keys(server_secret: str, row: EventSubscription) -> list[bytes]:
+    """The keys to sign with: the one before too, for a while after a change."""
+    old = row.previous_secret if row.previous_until and oauth_server._aware(row.previous_until) > utcnow() else None
+    return [key for sealed in (row.secret, old) if sealed and (key := _open(server_secret, sealed))]
 
 
 def dispatch(db: Session, sender: Sender, server_secret: str, user_id: int) -> int:
@@ -426,9 +442,8 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
     row = db.get(EventSubscription, ident)
     if row is None:
         return 0
-    url, position, attempts = row.url, row.cursor, row.attempts
-    old = row.previous_secret if row.previous_until and oauth_server._aware(row.previous_until) > now else None
-    keys = [key for sealed in (row.secret, old) if sealed and (key := _open(server_secret, sealed))]
+    url, position, failed = row.url, row.cursor, dict(row.failed)
+    keys = _keys(server_secret, row)
     kind = TYPES.get(row.name)
     # Access is rechecked at delivery: a revoked app or token, or a type that is gone, ends the subscription.
     if not keys or kind is None or not Credential(row.credential_kind, row.credential_id).alive(db, user_id):
@@ -437,11 +452,22 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
             db.execute(delete(EventSubscription).where(EventSubscription.id == ident))
             db.commit()
         return 0
-    if row.retry_after and oauth_server._aware(row.retry_after) > now:
-        return 0
     head = kind.head(db, user_id) if kind.passes else None  # read first: what is added meanwhile stays ahead
-    pending = kind.after(db, user_id, row.arguments, position)
+    # Each event is retried on its own: those due again, then what is new.
+    pending, lost = [], []
+    for at in sorted(int(p) for p, (_, due, _) in failed.items() if due <= time.time()):
+        again = kind.after(db, user_id, row.arguments, at - 1)
+        if again and again[0].position == at:
+            pending.append(again[0])
+        else:
+            lost.append(at)  # its row is gone
+            del failed[str(at)]
+    waiting = sum(due > time.time() for _, due, _ in failed.values())
+    take = waiting < STOP_AFTER  # as many as that waiting for their next try: the endpoint is down
+    fresh = kind.after(db, user_id, row.arguments, position) if take else []
     db.commit()  # no lock and no connection held while the endpoint answers
+    for at in lost:
+        _settle(db, ident, at, skipped=True)
 
     def live() -> bool:
         """Asked before every POST: unsubscribing or disconnecting while a batch goes out stops the rest of it."""
@@ -452,16 +478,18 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
         db.commit()
         return on
 
-    for item in pending:
+    in_a_row = 0
+    for item in pending + fresh:
         left = BUDGET_SECONDS - (time.monotonic() - started)
-        if left < MIN_SEND_SECONDS:
+        if left < MIN_SEND_SECONDS or in_a_row >= STOP_AFTER or not live():
             break
         # one message is one event on one subscription: the same id on every retry, and not made from the eventId
         message_id = "msg_" + hmac.new(server_secret.encode(), f"{ident}:{item.position}".encode(), "sha256").hexdigest()[:32]
-        body = json.dumps({"eventId": f"evt_{kind.name}_{item.position}", "name": kind.name, "timestamp": item.timestamp, "data": item.data,
-                           "cursor": str(item.position)}, separators=(",", ":"), ensure_ascii=False).encode()
-        if not live():
-            break
+        tries, _, before = failed.pop(str(item.position), (0, 0, position))
+        position = max(position, item.position)
+        body = json.dumps({"eventId": f"evt_{kind.name}_{item.position}", "name": kind.name, "timestamp": item.timestamp,
+                           "data": item.data, "cursor": str(_watermark(position, failed))},
+                          separators=(",", ":"), ensure_ascii=False).encode()
         try:
             status, _ = sender.post(url, ident, keys, message_id, body, min(left, TIMEOUT_SECONDS), owner=user_id)
         except NotSent:
@@ -469,22 +497,36 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
         except (httpx.HTTPError, Refused) as exc:
             status = None
             log.info("event delivery failed: %s", type(exc).__name__)  # never the address: it can carry a secret
-        accepted = status is not None and 200 <= status < 300
-        values = {"cursor": item.position, "attempts": 0, "retry_after": None}
-        if not accepted and status not in (410, 413):  # those two are never retried
-            attempts += 1
-            if attempts < GIVE_UP_AFTER:
-                _save(db, ident, attempts=attempts, retry_after=utcnow() + RETRY_AFTER * 2 ** (attempts - 1))
-                break
-        if not accepted:
-            values["skipped"] = True  # dropped for good: the next refresh says so (truncated)
-        sent += accepted
-        attempts = 0
-        _save(db, ident, **values)
+        if status is not None and 200 <= status < 300:
+            sent, in_a_row = sent + 1, 0
+            _settle(db, ident, item.position)
+        elif status in (410, 413) or tries + 1 >= GIVE_UP_AFTER:  # those two are never retried
+            _settle(db, ident, item.position, skipped=True)  # abandoned: the next refresh says so (truncated)
+        else:
+            in_a_row += 1
+            again = [tries + 1, time.time() + RETRY_AFTER.total_seconds() * 2 ** tries, before]
+            failed[str(item.position)] = again
+            _settle(db, ident, item.position, retry=again)
     else:
-        if head is not None and len(pending) < BATCH and head > (pending[-1].position if pending else position):
-            _save(db, ident, cursor=head)
+        if head is not None and take and len(fresh) < BATCH:
+            _settle(db, ident, head, only_cursor=True)
     return sent
+
+
+def _watermark(position: int, failed: dict) -> int:
+    """Everything at or before it was accepted or abandoned, so the client may keep it."""
+    return min([position, *(before for _, _, before in failed.values())])
+
+
+def _settle(db: Session, ident: str, position: int, *, retry: list | None = None, skipped: bool = False,
+            only_cursor: bool = False) -> None:
+    """Record what happened to one event, on the row as it is now: another request may be delivering too."""
+    row = db.get(EventSubscription, ident, with_for_update=True, populate_existing=True)
+    if row is not None and not (retry and position <= row.cursor and str(position) not in row.failed):
+        failed = {p: v for p, v in row.failed.items() if only_cursor or p != str(position)}
+        row.failed = {**failed, str(position): retry} if retry else failed
+        row.cursor, row.skipped = max(row.cursor, position), row.skipped or skipped
+    db.commit()
 
 
 def _terminate(sender: Sender, url: str, ident: str, keys: list[bytes], type_gone: bool, user_id: int) -> bool:
@@ -501,21 +543,15 @@ def _terminate(sender: Sender, url: str, ident: str, keys: list[bytes], type_gon
     return True
 
 
-def ending(db: Session, server_secret: str, user_id: int) -> list[tuple[str, str, bytes]]:
+def ending(db: Session, server_secret: str, user_id: int) -> list[tuple[str, str, list[bytes]]]:
     """What to tell once the account is gone. A read only: the caller holds the account lock until it has erased."""
     rows = db.scalars(select(EventSubscription).where(EventSubscription.user_id == user_id)).all()
-    return [(r.url, r.id, key) for r in rows if (key := _open(server_secret, r.secret))]
+    return [(r.url, r.id, keys) for r in rows if (keys := _keys(server_secret, r))]
 
 
-def notify_ended(sender: Sender, targets: list[tuple[str, str, bytes]], user_id: int) -> None:
+def notify_ended(sender: Sender, targets: list[tuple[str, str, list[bytes]]], user_id: int) -> None:
     """After the erasure was committed: tell each endpoint, within the usual budget."""
-    started = time.monotonic()
-    for url, ident, key in targets:
-        if BUDGET_SECONDS - (time.monotonic() - started) < MIN_SEND_SECONDS:
-            break
-        _terminate(sender, url, ident, [key], False, user_id)
-
-
-def _save(db: Session, ident: str, **values) -> None:
-    db.execute(update(EventSubscription).where(EventSubscription.id == ident).values(**values))
-    db.commit()
+    until = time.monotonic() + BUDGET_SECONDS - MIN_SEND_SECONDS
+    for url, ident, keys in targets:
+        while time.monotonic() < until and not _terminate(sender, url, ident, keys, False, user_id):
+            time.sleep(0.1)  # the send slots are busy, and there is no later: the subscription is gone

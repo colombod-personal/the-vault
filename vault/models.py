@@ -17,7 +17,7 @@ import secrets
 from datetime import date, datetime, timezone
 
 from mtg_toolkits.models import CollectionEntry, Condition, Finish
-from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Index, LargeBinary, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, text
+from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Index, LargeBinary, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, select, text
 from sqlalchemy import DDL, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
@@ -640,9 +640,8 @@ class EventSubscription(Base):
     secret: Mapped[bytes] = mapped_column(LargeBinary)
     previous_secret: Mapped[bytes | None] = mapped_column(LargeBinary)  # after a rotation, both sign for a short while
     previous_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    cursor: Mapped[int] = mapped_column(BigInteger)  # the last row delivered
-    attempts: Mapped[int] = mapped_column(Integer, default=0)  # failed tries at the next one
-    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # no try before this, after a failure
+    cursor: Mapped[int] = mapped_column(BigInteger)  # the last row tried: accepted, given up on, or in ``failed``
+    failed: Mapped[dict] = mapped_column(JSON, default=dict)  # row id -> [tries, unix time of the next one]
     skipped: Mapped[bool] = mapped_column(Boolean, default=False)  # an event was given up on since the last refresh
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -1000,6 +999,15 @@ EVENT_WRITES_LOCK = 7262  # first key of the two-key advisory lock on a person's
 
 def _share_write_lock(connection, user_id: int) -> None:
     connection.execute(text("SELECT pg_advisory_xact_lock_shared(:space, :user)"), {"space": EVENT_WRITES_LOCK, "user": user_id})
+
+
+def event_rows_removed(db, user_id, name: str, ids, deck_id: int | None = None) -> None:
+    """Rows an event is read from are being deleted: a subscription still owed one of them is told so (``truncated``)."""
+    gone = {str(i) for i in ids}
+    for row in db.scalars(select(EventSubscription).where(EventSubscription.user_id == user_id, EventSubscription.name == name)
+                          .order_by(EventSubscription.id).with_for_update().execution_options(populate_existing=True)) if gone else ():
+        if row.arguments.get("deck_id", deck_id) == deck_id and (row.cursor < max(map(int, gone)) or gone & row.failed.keys()):
+            row.skipped, row.failed = True, {p: v for p, v in row.failed.items() if p not in gone}
 
 
 @event.listens_for(Import, "before_insert")

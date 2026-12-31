@@ -12,6 +12,8 @@ import time
 import zipfile
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import httpx
 import pytest
@@ -21,8 +23,9 @@ from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
 from tests.test_mcp_modern import ok as result
 from tests.test_mcp_oauth import app, make_client, universe  # noqa: F401 - fixtures
 from twins.webhook_receiver import CALLBACK
-from vault import events, privacy, retention
-from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange, OAuthGrant, User, utcnow
+from vault import events, pinned, privacy, retention
+from vault.auth import Profile, find_or_create
+from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Identity, Import, LegalityChange, OAuthGrant, RateHit, User, utcnow
 
 CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -113,7 +116,7 @@ def test_a_failed_delivery_is_sent_again_and_after_unsubscribe_nothing_is(host, 
     save_deck(host, "First")
     assert receiver.events == []
     save_deck(host, "Second", "1 Shock\n")
-    assert receiver.events == []  # too soon to try again
+    assert len(receiver.events) == 1  # the second only: too soon to try the first again
     wait_over(app)
     result(host.modern("events/subscribe", params()))
     assert [e["data"]["change"] for e in receiver.events] == ["saved", "saved"]
@@ -151,6 +154,10 @@ def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app
 @pytest.mark.parametrize("change, code", [
     ({"name": "nothing.happens"}, -32023),
     ({"arguments": {"deck_id": "one"}}, -32602),
+    ({"arguments": []}, -32602),
+    ({"arguments": False}, -32602),
+    ({"delivery": {}}, -32602),
+    ({"name": "legality.changed", "arguments": {"format": "x" * 41}}, -32602),
     ({"arguments": {"deck_id": None}}, -32602),
     ({"arguments": {"deck_id": 10**12}}, -32602),  # past the column: it would break the query at delivery
     ({"delivery": {"url": CALLBACK + "?" + "a" * 2048, "secret": SECRET}}, -32602),
@@ -165,18 +172,6 @@ def test_what_is_refused(host, receiver, app, change, code):
     assert host.modern("events/subscribe", {**params(), **change}).json()["error"]["code"] == code
     with app.state.db.sessions() as db:
         assert db.scalar(select(EventSubscription.id)) is None
-
-
-def test_revoking_the_connection_ends_the_subscription(host, receiver, app):
-    result(host.modern("events/subscribe", params()))
-    with app.state.db.sessions() as db:
-        db.execute(update(EventSubscription).values(credential_id=999_999))
-        db.commit()
-    assert dispatch(app) == 0
-    with app.state.db.sessions() as db:
-        assert db.scalar(select(EventSubscription.id)) is None
-    (notice,) = receiver.terminated
-    assert notice["error"]["code"] == -32024
 
 
 def test_ttl_is_bounded_and_never_infinite(host, receiver):
@@ -228,7 +223,8 @@ def test_the_export_lists_subscriptions_without_secrets_and_erasure_removes_them
 def wait_over(app):
     """As if the time before the next try had passed."""
     with app.state.db.sessions() as db:
-        db.execute(update(EventSubscription).values(retry_after=None))
+        for row in db.scalars(select(EventSubscription)):
+            row.failed = {position: [tries, 0, before] for position, (tries, _, before) in row.failed.items()}
         db.commit()
 
 
@@ -239,7 +235,8 @@ def test_an_event_given_up_on_takes_spaced_tries_and_the_next_refresh_says_so(ho
     for n in range(2, events.GIVE_UP_AFTER + 1):
         with app.state.db.sessions() as db:
             row = db.scalar(select(EventSubscription))
-            assert row.attempts == n - 1 and row.retry_after is not None
+            ((tries, due, _),) = row.failed.values()
+            assert tries == n - 1 and due > time.time()
         wait_over(app)
         assert dispatch(app) == 0
     made = result(host.modern("events/subscribe", params()))
@@ -346,7 +343,7 @@ def test_a_refresh_does_not_start_the_tries_again(host, receiver, app):
     result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         row = db.scalar(select(EventSubscription))
-        assert row.attempts == 1 and row.retry_after is not None
+        assert [tries for tries, *_ in row.failed.values()] == [1]
 
 
 def test_a_ban_from_before_the_card_was_owned_is_not_news(host, receiver, app):
@@ -477,12 +474,8 @@ def test_losing_access_ends_the_subscription_with_a_terminated_notice(host, rece
         dispatch(app)
     (notice,) = receiver.terminated
     assert notice["error"]["code"] == -32024
-
-
-@pytest.mark.parametrize("change", [{"arguments": []}, {"arguments": False}, {"delivery": {}},
-                                    {"name": "legality.changed", "arguments": {"format": "x" * 41}}])
-def test_arguments_and_the_callback_must_be_what_the_schema_says(host, receiver, change):
-    assert host.modern("events/subscribe", {**params(), **change}).json()["error"]["code"] == -32602
+    with app.state.db.sessions() as db:
+        assert how == "account deletion" or db.scalar(select(EventSubscription.id)) is None
 
 
 def test_a_cursor_whose_row_is_gone_says_events_were_skipped(host, receiver, app):
@@ -540,3 +533,132 @@ def test_account_deletion_tells_the_endpoint_only_after_the_erasure(host, receiv
     res = host.browser.request("DELETE", "/api/v1/me", json={"confirm": "DELETE"}, headers={"Origin": app.state.settings.base_url})
     assert res.status_code == 200, res.text
     assert seen == [None] and len(receiver.terminated) == 1
+
+
+def test_a_failing_event_is_retried_on_its_own_and_the_cursor_stays_before_it(host, receiver, app):
+    made = result(host.modern("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500)
+    first, second = save_deck(host, "First"), save_deck(host, "Second", "1 Shock\n")
+    (event,) = receiver.events
+    assert event["data"]["deck_id"] == second["id"]  # not held back by the one before it
+    assert int(made["cursor"]) <= int(event["cursor"]) < event["data"]["version_id"]
+    wait_over(app)
+    refreshed = result(host.modern("events/subscribe", params()))
+    assert [e["data"]["deck_id"] for e in receiver.events] == [second["id"], first["id"]]
+    assert refreshed["cursor"] == str(event["data"]["version_id"]) and refreshed["truncated"] is False
+
+
+def test_an_endpoint_that_is_down_is_not_tried_for_every_change(host, receiver, app):
+    result(host.modern("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500, times=50)
+    for n in range(events.STOP_AFTER + 3):
+        save_deck(host, f"Deck {n}", f"{n + 1} Shock\n")
+    with app.state.db.sessions() as db:
+        assert len(db.scalar(select(EventSubscription)).failed) == events.STOP_AFTER
+
+
+def test_an_event_deleted_before_it_was_sent_is_reported(host, receiver, app):
+    result(host.modern("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500, times=events.STOP_AFTER)
+    decks = [save_deck(host, f"Deck {n}", f"{n + 1} Shock\n") for n in range(events.STOP_AFTER + 1)]
+    assert host.tool("delete_deck", deck_id=decks[-1]["id"], confirm=True)["result"]["isError"] is False
+    assert result(host.modern("events/subscribe", params()))["truncated"] is True
+
+
+def test_a_failed_legality_change_is_kept_though_the_cursor_moves_to_the_end(host, receiver, app):
+    import_csv(host)
+    result(host.modern("events/subscribe", params("legality.changed")))
+    with app.state.db.sessions() as db:
+        db.scalar(select(Entry).limit(1)).scryfall_id = "owned"
+        db.merge(Card(scryfall_id="owned", oracle_id="mine", name="C", set_code="x", collector_number="1", updated_at=utcnow()))
+        db.add(LegalityChange(oracle_id="mine", format="commander", old="legal", new="banned", observed_on=date(2026, 12, 1)))
+        db.commit()
+    receiver.fail_next("/mcp-events/*", status=500)
+    result(host.modern("events/subscribe", params("legality.changed")))
+    wait_over(app)
+    result(host.modern("events/subscribe", params("legality.changed")))
+    assert len(receiver.events) == 1
+
+
+def test_truncated_is_said_for_a_lost_event_only(host, receiver, app, make_client):
+    kept = save_deck(host, "Kept")
+    mine = {**params(), "arguments": {"deck_id": kept["id"]}}
+    result(host.modern("events/subscribe", mine))
+    result(host.modern("events/subscribe", params()))
+    other = make_client()
+    other.connect(write=True, scope="read write", email="other@example.com")
+    save_deck(other, "Theirs")  # row ids are shared: the next one is not the last one plus 1
+    receiver.fail_next("/mcp-events/*", status=500)
+    lost = save_deck(host, "Lost", "1 Shock\n")
+    cursor = result(host.modern("events/subscribe", params()))["cursor"]
+    result(host.modern("events/unsubscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500)
+    assert result(host.modern("events/subscribe", params(cursor=cursor)))["truncated"] is False
+    assert host.tool("delete_deck", deck_id=lost["id"], confirm=True)["result"]["isError"] is False
+    assert result(host.modern("events/subscribe", params()))["truncated"] is True
+    assert result(host.modern("events/subscribe", mine))["truncated"] is False
+
+
+def test_a_failure_that_comes_after_another_request_delivered_is_ignored(host, receiver, app, monkeypatch):
+    result(host.modern("events/subscribe", params()))
+    real, calls = app.state.webhooks.post, []
+
+    def post(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            dispatch(app)
+            raise httpx.ReadTimeout("late")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(app.state.webhooks, "post", post)
+    save_deck(host)
+    with app.state.db.sessions() as db:
+        assert len(receiver.events) == 1 and db.scalar(select(EventSubscription)).failed == {}
+
+
+def test_subscribing_while_the_account_is_deleted_is_refused_cleanly(host, app, monkeypatch):
+    def verify(*_):
+        with app.state.db.sessions() as db:
+            privacy.purge_user(db, db.scalar(select(User.id)))
+    monkeypatch.setattr(events, "_verify", verify)
+    assert host.modern("events/subscribe", params()).json()["error"]["code"] == events.FORBIDDEN
+
+
+def test_the_endpoint_is_told_when_an_empty_account_is_removed_by_a_link(host, receiver, app):
+    result(host.modern("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        old = db.scalar(select(Identity))
+        new = User(email="new@example.com")
+        db.add(new)
+        db.commit()
+        request = SimpleNamespace(state=SimpleNamespace(), app=app)
+        with mock.patch("vault.auth.require_live_session"):
+            find_or_create(db, Profile(old.provider, old.subject, None, None), new, request)
+        assert db.scalar(select(EventSubscription.id)) is None
+    assert len(receiver.terminated) == 1
+
+
+def test_a_worker_that_cannot_start_leaves_nothing_counted(monkeypatch):
+    slots, done = threading.Semaphore(1), []
+    monkeypatch.setattr(threading.Thread, "start", mock.Mock(side_effect=RuntimeError("can't start new thread")))
+    with pytest.raises(RuntimeError):
+        pinned.bounded(lambda: None, 1, slots, "x", done=lambda: done.append(1))
+    assert done == [1] and slots.acquire(blocking=False)
+
+
+def test_the_notice_after_deletion_waits_for_a_slot_and_is_signed_with_the_old_key_too(host, receiver, app):
+    result(host.modern("events/subscribe", params()))
+    result(host.modern("events/subscribe", params(secret=OTHER_SECRET)))  # the receiver still checks with the first
+    with app.state.db.sessions() as db:
+        user_id = db.scalar(select(User.id))
+        targets = events.ending(db, app.state.settings.session_secret, user_id)
+        assert not any("example.com" in key or key.startswith("events") for key in db.scalars(select(RateHit.key)))
+    real, tries = app.state.webhooks.post, []
+
+    def post(*args, **kwargs):
+        tries.append(1)
+        if len(tries) == 1:
+            raise events.NotSent()
+        return real(*args, **kwargs)
+    with mock.patch.object(app.state.webhooks, "post", post):
+        events.notify_ended(app.state.webhooks, targets, user_id)
+    assert len(receiver.terminated) == 1

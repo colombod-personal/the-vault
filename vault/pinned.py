@@ -111,8 +111,9 @@ def request(method: str, url: str, host: str, found: list[str] | None, read: Cal
 def bounded(work: Callable, seconds: float, slots: threading.Semaphore, name: str, cut: Callable | None = None,
             done: Callable = lambda: None):
     """``work()`` in a worker the caller waits on for at most ``seconds``, DNS lookup included, however slowly the other end
-    drips; at most as many at once as ``slots`` allows. ``done`` runs when the worker ends, however long after the caller. ``cut`` ends the connection of a worker that is out of time (without
-    it the worker ends at its own timeouts and gives its slot back then)."""
+    drips; at most as many at once as ``slots`` allows. ``done`` runs when the worker ends, however long after the caller.
+    ``cut`` ends the connection of a worker that is out of time (without it the worker ends at its own timeouts and gives its
+    slot back then)."""
     if not slots.acquire(blocking=False):
         raise Busy()
     outcome: dict = {}
@@ -127,7 +128,12 @@ def bounded(work: Callable, seconds: float, slots: threading.Semaphore, name: st
             done()
 
     worker = threading.Thread(target=run, daemon=True, name=name)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:  # no thread to be had: nothing will run, nothing may stay counted
+        slots.release()
+        done()
+        raise
     worker.join(seconds)
     if worker.is_alive():
         if cut:

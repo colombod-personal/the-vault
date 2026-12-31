@@ -48,7 +48,7 @@ from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import outbound, recent_signin
+from . import events, outbound, recent_signin
 from .config import Settings
 from .locks import lock_account, lock_accounts
 from .models import Identity, User, new_session_key, utcnow
@@ -369,6 +369,8 @@ def _claim_identity(db: Session, identity: Identity, current: User, hold: Reques
         other.session_key = new_session_key()  # signs out every browser on it
     else:
         db.expunge(other)
+        if hold is not None:
+            hold.state.ended = (events.ending(db, hold.app.state.settings.session_secret, other_id), other_id)
         for stmt in personal_data(other_id).values():
             db.execute(stmt.execution_options(synchronize_session=False))
     # No audit table: a log line without personal data.
@@ -524,10 +526,14 @@ def find_or_create(db: Session, profile: Profile, current: User | None = None, h
         profile = Profile(profile.provider, profile.subject, None, profile.name)  # (so not verified either)
     key = () if hold is None else (hold,)  # (only passed when there is a request to hold to its live session)
     try:
-        return _find_or_create(db, profile, current, *key)
+        user = _find_or_create(db, profile, current, *key)
     except IntegrityError:
         db.rollback()
-        return _find_or_create(db, profile, current, *key)
+        user = _find_or_create(db, profile, current, *key)
+    ended = getattr(hold.state, "ended", None) if hold is not None else None
+    if ended:  # the empty account that was removed had event subscriptions
+        events.notify_ended(hold.app.state.webhooks, *ended)
+    return user
 
 
 def _find_or_create(db: Session, profile: Profile, current: User | None, hold: Request | None = None) -> User:

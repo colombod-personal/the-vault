@@ -1185,17 +1185,13 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
         if method == "events/list" and modern is not None:  # the events extension starts at this revision
             return _result(id_, {"events": events.listing()})
         if method in ("events/poll", "events/stream") and modern is not None:
-            error = _rpc_error(id_, events.UNSUPPORTED, "Unsupported: only webhook delivery is offered")
-            error["error"]["data"] = {"feature": "deliveryMode", "value": method.split("/")[1]}
-            return error
+            return _rpc_error(id_, events.UNSUPPORTED, "Unsupported: only webhook delivery is offered",
+                              {"feature": "deliveryMode", "value": method.split("/")[1]})
         if method in ("events/subscribe", "events/unsubscribe") and modern is not None:
             try:
                 return _result(id_, await run_in_threadpool(change_subscription, request, method, params))
             except events.EventError as no:
-                error = _rpc_error(id_, no.code, no.message)
-                if no.data:
-                    error["error"]["data"] = no.data
-                return error
+                return _rpc_error(id_, no.code, no.message, no.data)
         if method == "prompts/list":
             return _result(id_, {"prompts": [{k: p[k] for k in ("name", "title", "description", "arguments")} for p in PROMPTS]})
         if method == "prompts/get":

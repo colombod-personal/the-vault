@@ -44,11 +44,11 @@ Choices the specification leaves to the server:
   not committed in order.
 - **Lifetime** 1 hour by default, 5 minutes to 24 hours; a request for no expiry gets 24 hours. 10 subscriptions a person,
   30 subscribe calls a minute, 8 sends at once across everyone (2 per account), about 8 seconds of delivery added to a change at most.
-- One event that fails holds the ones after it until it is accepted or abandoned (the specification describes retrying each
-  on its own).
+- Each event is retried on its own and later ones are not held back; the cursor stays before the oldest one still failing.
+  With 3 events waiting for a retry the endpoint counts as down and new ones wait too.
 - Not sent: `deliveryStatus` and `gap` envelopes (both optional here: `truncated` says events were skipped).
-- A change whose row is removed before it is sent (deck versions past the newest 20, imports cleared by a collection reset)
-  is not sent, and `truncated` does not say so. A deck deleted is not an event. A `deck.changed` the assistant caused itself
+- A change whose row is removed before it is sent (old deck versions, a deleted deck, imports cleared by a reset) is not sent;
+  the next refresh answers `truncated: true`. A deck deleted is not an event. A `deck.changed` the assistant caused itself
   is delivered too, so an instruction that edits decks on it can loop.
 
 ## Who can use it today

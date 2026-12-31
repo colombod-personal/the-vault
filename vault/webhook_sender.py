@@ -98,6 +98,7 @@ class Sender:
             if self._owners[owner] >= MAX_PER_OWNER:
                 raise NotSent("this account's send slots are busy")
             self._owners[owner] += 1
+
         def done() -> None:  # the account's count lasts as long as the worker does, not as long as the caller waits
             with self._guard:
                 self._owners[owner] -= 1
@@ -113,4 +114,3 @@ class Sender:
             raise
         except Exception as exc:  # noqa: BLE001  (the class name only: a message can carry the address)
             raise Refused(f"send failed: {type(exc).__name__}") from None
-

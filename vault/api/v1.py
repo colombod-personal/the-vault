@@ -44,7 +44,7 @@ from .. import deck_tools, lookouts, possible_loops
 from .. import config
 from ..importer import (ImportConflict, ImportError_, ImportOptions, NoSuchBucket, export_collection,
                         import_collection, preview_import as preview_collection_import, user_entries)
-from ..models import AccessToken, ApiSession, Bucket, Card, CatalogSource, Deck, Identity, Import, NativeNonce, OAuthClient, OAuthGrant, OracleCard, Passkey, PriceSnapshot, Share, User
+from ..models import AccessToken, ApiSession, Bucket, Card, CatalogSource, Deck, DeckVersion, Identity, Import, NativeNonce, OAuthClient, OAuthGrant, OracleCard, Passkey, PriceSnapshot, Share, User, event_rows_removed
 from ..native import LEEWAY as NATIVE_LEEWAY, NativeTokenError, NativeVerifier, ProviderUnavailable
 from ..passkeys import remove_passkey
 from ..prices import compute_values
@@ -1273,6 +1273,8 @@ def build_router(get_db, current_user, optional_user, settings, verifier: Native
         except recovery.RecoveryError as exc:
             raise HTTPException(exc.status, str(exc)) from None
         db.execute(delete(Share).where(Share.deck_id == deck.id))
+        gone = db.scalars(select(DeckVersion.id).where(DeckVersion.deck_id == deck.id)).all()
+        event_rows_removed(db, user.id, "deck.changed", gone, deck.id)
         db.delete(deck)
         db.commit()
         return {"deleted": True, "recoverable_until": _iso(item.expires_at), "recovery_id": item.id,
