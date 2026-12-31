@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import catalog_queries, locks, oauth_server, tokens
@@ -57,6 +58,7 @@ MIN_SEND_SECONDS = 1.0  # less of the budget than this left: don't start a send 
 MAX_CONCURRENT_SENDS = 8  # across everyone: slow receivers can't take all of the server's threads
 MAX_ADDRESSES = 3  # of a callback host's addresses, taking turns between IPv4 and IPv6
 MAX_URL = 2048
+WRITERS_WAIT = "2s"  # for writers in flight (a long import): past it, what is pending goes out after a later change
 ROTATION_GRACE = timedelta(minutes=10)
 ANSWER_LIMIT = 64 * 1024  # of a receiver's answer: only the challenge is read
 CALLBACK_ERROR = -32015  # ChatGPT's CallbackEndpointError
@@ -89,7 +91,7 @@ def _iso(value: datetime) -> str:
 
 
 def _wait_for_writers(db: Session, user_id: int) -> None:
-    db.execute(text(f"SET LOCAL lock_timeout = '{locks.LOCK_TIMEOUT}'"))
+    db.execute(text(f"SET LOCAL lock_timeout = '{WRITERS_WAIT}'"))
     db.execute(select(func.pg_advisory_xact_lock(EVENT_WRITES_LOCK, user_id)))
 
 
@@ -304,14 +306,17 @@ class Sender:
         worker = threading.Thread(target=work, daemon=True, name="event-webhook")
         worker.start()
         worker.join(timeout)
-        if worker.is_alive():  # still reading headers or a chunk: httpx times out each read, not the whole send
+        cut = worker.is_alive()
+        if cut:  # still reading headers or a chunk: httpx times out each read, not the whole send
             for stream in streams:
                 try:
                     stream.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
                 except (OSError, AttributeError):
                     pass  # already closed
             worker.join(0.5)
-        if "answer" in outcome and time.monotonic() <= deadline + 0.5:
+        if cut:  # whatever error ending the connection raised in the worker, it was too slow
+            raise httpx.ReadTimeout("too slow")
+        if "answer" in outcome:
             return outcome["answer"]
         if "error" in outcome:
             raise outcome["error"]
@@ -504,8 +509,15 @@ def dispatch(db: Session, sender: Sender, server_secret: str, user_id: int) -> i
         return 0  # most people: one read, nothing else
     db.commit()
     for ident in idents:
+        if BUDGET_SECONDS - (time.monotonic() - started) < MIN_SEND_SECONDS:
+            break
         try:
             sent += _deliver(db, sender, server_secret, user_id, ident, started)
+        except OperationalError as exc:
+            db.rollback()
+            log.info("event dispatch put off: %s", type(exc.orig).__name__)
+            if getattr(exc.orig, "sqlstate", None) == "55P03":  # writers in flight: the others wait on the same lock
+                break
         except Exception as exc:  # noqa: BLE001  (one subscription's trouble is not the next one's)
             db.rollback()
             log.warning("event dispatch failed for one subscription: %s", type(exc).__name__)

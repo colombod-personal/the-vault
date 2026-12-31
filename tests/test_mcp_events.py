@@ -21,7 +21,7 @@ from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
 from twins.mcp_client import McpClient
 from twins.webhook_receiver import CALLBACK
 from vault import events
-from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, LegalityChange, User, utcnow
+from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange, User, utcnow
 
 CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -394,7 +394,7 @@ def test_a_receiver_that_drips_its_headers_gives_its_slot_back():
             return super().handle_request(request)
 
     sender = events.Sender(transport=Local())
-    with pytest.raises(httpx.HTTPError):
+    with pytest.raises(httpx.TimeoutException):
         sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}", timeout=0.5)
     time.sleep(0.2)
     free = sender._slots._value  # while the server is still dripping
@@ -434,3 +434,22 @@ def test_an_event_the_receiver_refuses_for_good_is_reported_as_missing(host, rec
     receiver.fail_next("/mcp-events/*", status=status)
     save_deck(host, "Refused")
     assert result(host.mcp("events/subscribe", params()))["truncated"] is True and receiver.events == []
+
+
+def test_a_long_import_does_not_hold_a_save_for_every_subscription(host, receiver, app):
+    for arguments in ({}, {"format": "commander"}, {"format": "modern"}):
+        result(host.mcp("events/subscribe", {**params("legality.changed" if arguments else "deck.changed"), "arguments": arguments}))
+    result(host.mcp("events/subscribe", params("collection.changed")))
+    deck = save_deck(host, "One")
+    with app.state.db.sessions() as db:
+        user_id = db.scalar(select(User.id))
+    writer = app.state.db.sessions()
+    writer.add(Import(user_id=user_id, filename="x.csv", source="x", rows=0, copies=0))
+    writer.flush()
+    started = time.monotonic()
+    with app.state.db.sessions() as db:
+        events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
+    assert time.monotonic() - started < 4  # one short wait, not one for each subscription
+    writer.rollback()
+    writer.close()
+    assert deck["id"]
