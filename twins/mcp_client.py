@@ -48,7 +48,7 @@ APPS_CAPABILITIES = {"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": 
 SESSION_HEADER = "Mcp-Session-Id"
 MODERN = "2026-07-28"  # the revision with no handshake: version, client and capabilities on every request (docs/mcp-apps.md, two eras)
 # Whose Mcp-Name header carries the request's own name or address (Streamable HTTP, 2026-07-28, "Standard Request Headers").
-NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri", "events/subscribe": "name", "events/unsubscribe": "name", "events/poll": "name", "events/stream": "name"}
 
 
 def mcp_name_header(value: str) -> str:

@@ -8,16 +8,18 @@ import hmac
 import socket
 import threading
 import time
+from collections import Counter
 from urllib.parse import urlsplit
 
 import httpx
 
-from .file_fetch import MAX_ADDRESSES, Refused, check_url, public_addresses, system_resolver
-from .oauth_clients import interleaved
+from .file_fetch import Refused, check_url
+from .pinned import Busy, NotPublic, TooSlow, bounded, public_addresses, request, system_resolver
 
 TIMEOUT_SECONDS = 4.0
 MAX_CONCURRENT_SENDS = 8  # across everyone: slow receivers can't take all of the server's threads
 MAX_URL = 2048
+MAX_PER_OWNER = 2  # sends at once for one account, so it cannot take every slot
 ANSWER_LIMIT = 64 * 1024  # of a receiver's answer: only the challenge is read
 
 
@@ -39,6 +41,8 @@ class Sender:
         self.transport = transport
         self.resolver = resolver or system_resolver
         self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_SENDS)
+        self._owners: Counter = Counter()
+        self._guard = threading.Lock()
 
     def check(self, url: object) -> str:
         """The callback's host name, or ``Refused``. Nothing is contacted."""
@@ -51,72 +55,59 @@ class Sender:
         return check_url(url, (host,))
 
     def post(self, url: str, subscription_id: str, keys: list[bytes], message_id: str, body: bytes,
-             timeout: float = TIMEOUT_SECONDS) -> tuple[int, bytes]:
+             timeout: float = TIMEOUT_SECONDS, owner: object = None) -> tuple[int, bytes]:
         """(status, start of the answer). Raises ``Refused`` or ``httpx.HTTPError``."""
         host = self.check(url)
         stamp = str(int(time.time()))
         headers = {"Content-Type": "application/json", "webhook-id": message_id, "webhook-timestamp": stamp,
                    "webhook-signature": " ".join(sign(k, message_id, stamp, body) for k in keys),
                    "X-MCP-Subscription-Id": subscription_id, "User-Agent": "TheVault-events/1", "Accept-Encoding": "identity"}
-        if not self._slots.acquire(blocking=False):
-            raise NotSent("every send slot is busy")
-        outcome: dict = {}
-        streams: list = []  # the connection's streams, so the caller can end it
+        streams: list = []  # the connection's streams, so the deadline can end it
         deadline = time.monotonic() + timeout
 
         def watch(event: str, info: dict) -> None:
             if event.endswith(("connect_tcp.complete", "start_tls.complete")):
                 streams.append(info["return_value"])
 
-        def work() -> None:
-            try:
-                outcome["answer"] = self._send(url, host, headers, body, deadline, watch)
-            except (Refused, httpx.HTTPError) as exc:
-                outcome["error"] = exc
-            except Exception as exc:  # noqa: BLE001  (the class name only: a message can carry the address)
-                outcome["error"] = Refused(f"send failed: {type(exc).__name__}")
-            finally:
-                self._slots.release()
-
-        worker = threading.Thread(target=work, daemon=True, name="event-webhook")
-        worker.start()
-        worker.join(timeout)
-        if worker.is_alive():  # still reading headers or a chunk: httpx times out each read, not the whole send
+        def cut() -> None:  # httpx times out each read, not the whole send
             for stream in streams:
                 try:
                     stream.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
                 except (OSError, AttributeError):
                     pass  # already closed
-            worker.join(0.5)
-            raise httpx.ReadTimeout("too slow")  # whatever ending the connection raised in the worker, it was too slow
-        if "answer" in outcome:
-            return outcome["answer"]
-        raise outcome.get("error") or httpx.ReadTimeout("too slow")
 
-    def _send(self, url: str, host: str, headers: dict, body: bytes, deadline: float, watch) -> tuple[int, bytes]:
-        addresses: list = [None]
-        if self.transport is None:  # pin: connect to an address that was checked
-            addresses = interleaved(public_addresses(self.resolver, host))[:MAX_ADDRESSES]
-        failure: httpx.HTTPError = httpx.ConnectTimeout("too slow")
-        for address in addresses:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            target, extensions, sent = url, {"trace": watch}, dict(headers)
-            if address is not None:
-                target = str(httpx.URL(url).copy_with(host=address))
-                sent["Host"], extensions["sni_hostname"] = host, host
+        def read(res: httpx.Response) -> tuple[int, bytes]:
+            answer = b""  # raw, never decompressed: a small compressed answer can't become a large one
+            for chunk in [res.content] if res.is_stream_consumed else res.iter_raw():
+                answer += chunk
+                if len(answer) >= ANSWER_LIMIT:
+                    break
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("too slow")
+            return res.status_code, answer[:ANSWER_LIMIT]
+
+        def send() -> tuple[int, bytes]:
             try:
-                with httpx.Client(transport=self.transport, timeout=left, follow_redirects=False, trust_env=False) as client:
-                    with client.stream("POST", target, content=body, headers=sent, extensions=extensions) as res:
-                        answer = b""  # raw, never decompressed: a small compressed answer can't become a large one
-                        for chunk in [res.content] if res.is_stream_consumed else res.iter_raw():
-                            answer += chunk
-                            if len(answer) >= ANSWER_LIMIT:
-                                break
-                            if time.monotonic() > deadline:
-                                raise httpx.ReadTimeout("too slow")
-                        return res.status_code, answer[:ANSWER_LIMIT]
-            except httpx.ConnectError as exc:  # nothing was sent: the next address
-                failure = exc
-        raise failure
+                found = None if self.transport else public_addresses(self.resolver, host)
+            except NotPublic as exc:
+                raise Refused(f"host {exc}") from None
+            return request("POST", url, host, found, read, transport=self.transport, deadline=deadline, headers=headers,
+                           content=body, trace=watch, retry=httpx.ConnectError)  # nothing was sent: the next address
+
+        with self._guard:
+            if self._owners[owner] >= MAX_PER_OWNER:
+                raise NotSent("this account's send slots are busy")
+            self._owners[owner] += 1
+        try:
+            return bounded(send, timeout, self._slots, "event-webhook", cut)
+        except Busy:
+            raise NotSent("every send slot is busy") from None
+        except TooSlow:
+            raise httpx.ReadTimeout("too slow") from None
+        except (Refused, httpx.HTTPError):
+            raise
+        except Exception as exc:  # noqa: BLE001  (the class name only: a message can carry the address)
+            raise Refused(f"send failed: {type(exc).__name__}") from None
+        finally:
+            with self._guard:
+                self._owners[owner] -= 1

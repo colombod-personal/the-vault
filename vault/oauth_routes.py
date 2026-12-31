@@ -487,9 +487,9 @@ def build_router(get_db, settings: Settings, fetcher: clients.ClientFetcher, aut
         return JSONResponse(result, headers={**NO_STORE, **CORS})
 
     @router.post("/oauth/revoke", dependencies=limit, include_in_schema=False)
-    def revoke(token: str | None = Form(None), client_id: str | None = Form(None), db: Session = Depends(get_db)):
+    def revoke(request: Request, token: str | None = Form(None), client_id: str | None = Form(None), db: Session = Depends(get_db)):
         if token and client_id:
-            server.revoke_token(db, client_id, token)
+            request.state.user_id = server.revoke_token(db, client_id, token)  # vault.app tells its event endpoints
         return Response(status_code=200, headers={**NO_STORE, **CORS})  # the same answer whatever the token was
 
     # -- dynamic client registration ------------------------------------------------------

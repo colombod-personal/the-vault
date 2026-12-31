@@ -347,13 +347,16 @@ def authenticate(db: Session, bearer: str, resource: str) -> tuple[User, set[str
     return (user, set(grant.access_scopes.split())) if user else None
 
 
-def revoke_token(db: Session, client_id: str, token: str) -> None:
+def revoke_token(db: Session, client_id: str, token: str) -> int | None:
     """RFC 7009: revoke the grant behind an access or refresh token of this client. Anything else
     is ignored (the answer is the same either way)."""
     h = _hash(token or "")
     grant = db.scalar(select(OAuthGrant).where((OAuthGrant.access_hash == h) | (OAuthGrant.refresh_hash == h)))
-    if grant is not None and grant.client_id == client_id:
-        revoke_grant(db, grant.id)
+    if grant is None or grant.client_id != client_id:
+        return None
+    user_id = grant.user_id
+    revoke_grant(db, grant.id)
+    return user_id
 
 
 # -- connected apps --------------------------------------------------------------------------

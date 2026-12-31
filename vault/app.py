@@ -229,7 +229,8 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
         An MCP tool's change is its in-process API call, so the MCP endpoint itself is left out."""
         response = await call_next(request)
         user_id = getattr(request.state, "user_id", None)
-        if user_id and request.url.path != mcp.PATH and response.status_code < 300 and is_write(request.method, request.url.path):
+        if user_id and request.url.path != mcp.PATH and response.status_code < 300 and (
+                is_write(request.method, request.url.path) or request.url.path == "/api/v1/auth/revoke"):
             await run_in_threadpool(send_events, user_id)
         return response
 

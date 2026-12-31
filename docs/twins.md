@@ -39,9 +39,9 @@ Microsoft's `amplifier-bundle-digital-twin-universe`.
   such a file existing. `tests/conformance` checks the two answers with one HEAD each; the tests never reach the host. The rolling window
   (#417) also reads Scryfall's list of sets (one request, `GET /sets`: code, set type, release day), which the Scryfall twin builds from the cards
   it holds (`add_card(..., set_type=..., released_at=...)`); a conformance check compares its shape with the real list's.
-- **The callback ChatGPT and dots give for MCP events** (`twins/webhook_receiver.py`, vault-4q3.3): `receiver.example.com`. It checks the
-  Standard Webhooks signature, echoes the challenge and keeps one of each event. From OpenAI's documentation as read on 2026-12-31;
-  **not compared with the live service**, which has no address the tests could call.
+- **A webhook callback for MCP events** (`twins/webhook_receiver.py`, vault-4q3.3): `receiver.example.com`. It checks the
+  Standard Webhooks signature, echoes the challenge and keeps one of each message, events and `terminated` envelopes apart.
+  Written from the Events specification; no live client has been compared with it.
 - **The host ChatGPT serves an attached file from** (`twins/openai_files.py`, vault-0n9.3): `files.oaiusercontent.com`, a link with a signed query that
   works for five minutes, from OpenAI's documentation of GPT Actions (read 2026-10-12). **It is the documentation's reading, not a
   recording**: the Apps SDK documents `download_url` but not its host, lifetime, redirects or content type, and no real address has

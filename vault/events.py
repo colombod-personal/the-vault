@@ -1,9 +1,6 @@
-"""MCP Events: webhook subscriptions, so an assistant (an OpenAI dot, ChatGPT) hears about changes without being asked to look.
+"""MCP Events (SEP-3415, ``io.modelcontextprotocol/events``, Beta): webhook delivery only.
 
-The wire format is the one ChatGPT and dots implement (developers.openai.com/plugins/build/mcp-events, read 2026-12-31): the
-``events`` capability, ``events/list``, ``events/subscribe``, ``events/unsubscribe``, Standard Webhooks signatures with
-``webhook-id`` equal to ``eventId``, a challenge before anything is delivered, and ``-32015`` when the callback fails it. It is
-the draft behind SEP-3415; only webhook delivery is offered (docs/mcp-extensions.md).
+The specification is modelcontextprotocol/ext-events, ``specification/beta/events/events.mdx`` (docs/mcp-extensions.md).
 
 There is no background worker: what is pending is sent after a request that changed something (``dispatch``), and on every
 subscribe or refresh. Each event type reads a table that already exists and the cursor is its row id, so nothing is queued and a
@@ -47,13 +44,13 @@ MIN_TTL, MAX_TTL = timedelta(minutes=5), timedelta(hours=24)  # no subscription 
 SUBSCRIBES_A_MINUTE = 30
 BATCH = 20  # events per subscription per dispatch
 BUDGET_SECONDS = 8.0  # for one person's dispatch: a slow receiver must not hold a write request for long
-GIVE_UP_AFTER = 8  # failed deliveries of one event, spaced out by RETRY_AFTER, before it is skipped (about an hour)
-RETRY_AFTER = timedelta(seconds=30)  # doubled after each failure, up to RETRY_AT_MOST
-RETRY_AT_MOST = timedelta(minutes=30)
+GIVE_UP_AFTER = 5  # attempts at one event, spaced out by RETRY_AFTER (7.5 minutes in all), before it is abandoned
+RETRY_AFTER = timedelta(seconds=30)  # doubled after each failure
 MIN_SEND_SECONDS = 1.0  # less of the budget than this left: don't start a send that would be counted as the receiver's failure
 WRITERS_WAIT = "2s"  # for writers in flight (a long import): past it, what is pending goes out after a later change
 ROTATION_GRACE = timedelta(minutes=10)
-CALLBACK_ERROR = -32015  # ChatGPT's CallbackEndpointError
+# The extension's error codes (its "Error Handling" table).
+NOT_FOUND, FORBIDDEN, EXHAUSTED, UNSUPPORTED, CALLBACK_ERROR = -32023, -32024, -32025, -32026, -32027
 
 
 class EventError(Exception):
@@ -97,7 +94,7 @@ class EventType:
     description: str
     arguments: dict  # inputSchema properties
     payload: dict  # payloadSchema properties
-    head: Callable[[Session, int], int]  # the position "from now on" starts after
+    head: Callable[..., int]  # (db, user id, before=None): the latest position, or the latest older than ``before``
     after: Callable[[Session, int, dict, int], list[Occurrence]]  # (db, user id, arguments, position), oldest first
     passes: bool = False  # rows that don't match now never will: the cursor moves past them (a card added later is not news)
 
@@ -110,8 +107,9 @@ class EventType:
 
 
 @_after_writers
-def _import_head(db: Session, user_id: int) -> int:
-    return db.scalar(select(func.max(Import.id)).where(Import.user_id == user_id)) or 0
+def _import_head(db: Session, user_id: int, before: datetime | None = None) -> int:
+    query = select(func.max(Import.id)).where(Import.user_id == user_id)
+    return db.scalar(query.where(Import.created_at < before) if before else query) or 0
 
 
 @_after_writers
@@ -121,9 +119,9 @@ def _imports(db: Session, user_id: int, arguments: dict, position: int) -> list[
 
 
 @_after_writers
-def _deck_head(db: Session, user_id: int) -> int:
-    return db.scalar(select(func.max(DeckVersion.id)).join(Deck, Deck.id == DeckVersion.deck_id)
-                     .where(Deck.user_id == user_id)) or 0
+def _deck_head(db: Session, user_id: int, before: datetime | None = None) -> int:
+    query = select(func.max(DeckVersion.id)).join(Deck, Deck.id == DeckVersion.deck_id).where(Deck.user_id == user_id)
+    return db.scalar(query.where(DeckVersion.created_at < before) if before else query) or 0
 
 
 @_after_writers
@@ -136,8 +134,9 @@ def _decks(db: Session, user_id: int, arguments: dict, position: int) -> list[Oc
     return [Occurrence(v.id, _iso(v.created_at), {"deck_id": v.deck_id, "version_id": v.id, "change": v.source}) for v in rows]
 
 
-def _legality_head(db: Session, user_id: int) -> int:
-    return db.scalar(select(func.max(LegalityChange.id))) or 0
+def _legality_head(db: Session, user_id: int, before: datetime | None = None) -> int:
+    query = select(func.max(LegalityChange.id))
+    return db.scalar(query.where(LegalityChange.observed_on <= before.date()) if before else query) or 0
 
 
 def _legality(db: Session, user_id: int, arguments: dict, position: int) -> list[Occurrence]:
@@ -172,7 +171,7 @@ TYPES: dict[str, EventType] = {t.name: t for t in (
     EventType("legality.changed", "A card you own changed legality",
               "Fires when a card in the person's collection is banned, restricted, unbanned or enters or leaves a format "
               "(from Scryfall's card data, checked daily; delivered at the next refresh or change). Optionally for one format.",
-              {"format": {**STRING, "description": "A format as Scryfall names it, such as commander or modern."}},
+              {"format": {**STRING, "maxLength": 40, "description": "A format as Scryfall names it, such as commander or modern."}},
               {"oracle_id": STRING, "name": STRING, "format": STRING, "old": STRING, "new": STRING, "observed_on": STRING,
                "provenance": {"type": "array", "items": {"type": "object"}}}, _legality_head, _legality, passes=True),
 )}
@@ -194,7 +193,7 @@ class Credential:
     def alive(self, db: Session, user_id: int) -> bool:
         grant = self.kind == "grant"
         row = db.get(OAuthGrant if grant else AccessToken, self.id)
-        return (row is not None and row.user_id == user_id
+        return (row is not None and row.user_id == user_id and "read" in (row.access_scopes if grant else row.scopes).split()
                 and oauth_server._aware(row.refresh_expires if grant else row.expires_at) > utcnow())
 
 
@@ -208,7 +207,7 @@ def credential_of(db: Session, bearer: str) -> Credential:
     else:
         found, kind = None, ""
     if found is None:
-        raise EventError(-32024, "Forbidden: subscribe with a connected app or a personal access token")
+        raise EventError(FORBIDDEN, "Forbidden: subscribe with a connected app or a personal access token")
     return Credential(kind, found)
 
 
@@ -230,13 +229,13 @@ def signing_key(secret: object) -> bytes:
     raise EventError(-32602, "Invalid params: delivery.secret must be whsec_ and base64 of 24 to 64 random bytes")
 
 
-def _verify(sender: Sender, url: str, subscription_id: str, key: bytes) -> None:
+def _verify(sender: Sender, url: str, subscription_id: str, key: bytes, user_id: int) -> None:
     """The endpoint must echo a fresh challenge before anything else is sent to it (no flooding of a stranger's address)."""
     challenge = secrets.token_urlsafe(32)
     body = json.dumps({"type": "verification", "challenge": challenge}, separators=(",", ":")).encode()
     reason = "challenge_failed"
     try:
-        status, answer = sender.post(url, subscription_id, [key], f"msg_verification_{secrets.token_hex(12)}", body)
+        status, answer = sender.post(url, subscription_id, [key], f"msg_verification_{secrets.token_hex(12)}", body, owner=user_id)
         if 200 <= status < 300:
             given = json.loads(answer).get("challenge")
             if isinstance(given, str) and hmac.compare_digest(given.encode(), challenge.encode()):
@@ -244,12 +243,12 @@ def _verify(sender: Sender, url: str, subscription_id: str, key: bytes) -> None:
         elif status >= 400:
             reason = "http_5xx" if status >= 500 else "http_4xx"
     except NotSent:
-        raise EventError(-32025, "ResourceExhausted: busy, try again in a minute", {"limit": "rate"}) from None
+        raise EventError(EXHAUSTED, "ResourceExhausted: busy, try again in a minute", {"limit": "rate"}) from None
     except httpx.TimeoutException:
         reason = "timeout"
-    except (httpx.HTTPError, Refused):
-        reason = "connection_refused"
-    except (ValueError, AttributeError):
+    except (httpx.HTTPError, Refused) as exc:
+        reason = "tls_error" if "SSL" in str(exc) or "CERTIFICATE" in str(exc) else "connection_refused"
+    except (ValueError, AttributeError, RecursionError):
         pass
     raise EventError(CALLBACK_ERROR, "CallbackEndpointError", {"reason": reason})
 
@@ -263,19 +262,25 @@ def subscription_id(user_id: int, url: str, name: str, arguments: dict) -> str:
 
 
 def _request(params: dict, valid: Callable) -> tuple[EventType, dict, str, dict]:
-    name, arguments, delivery = params.get("name"), params.get("arguments") or {}, params.get("delivery")
+    name, arguments, delivery = params.get("name"), params.get("arguments"), params.get("delivery")
+    arguments = {} if arguments is None else arguments
     kind = TYPES.get(name) if isinstance(name, str) else None
     if kind is None:
-        raise EventError(-32023, "NotFound: unknown event name (events/list names them)", {"kind": "event"})
+        raise EventError(NOT_FOUND, "NotFound: unknown event name (events/list names them)", {"kind": "event"})
     why = valid(kind.descriptor()["inputSchema"], arguments, "arguments")
     if not why and any(value is None for value in arguments.values()):  # it would filter on "is null" and never match
         why = "leave an argument out rather than sending null"
     if why:
         raise EventError(-32602, f"Invalid params: {why}")
-    if not isinstance(delivery, dict) or delivery.get("mode", "webhook") != "webhook":
+    if not isinstance(delivery, dict):
         raise EventError(-32602, "Invalid params: delivery must be a webhook with a url")
+    if delivery.get("mode", "webhook") != "webhook":
+        raise EventError(UNSUPPORTED, "Unsupported: only webhook delivery is offered",
+                         {"feature": "deliveryMode", "value": str(delivery["mode"])[:20]})
     url = delivery.get("url")
-    return kind, arguments, url if isinstance(url, str) else "", delivery
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise EventError(-32602, "Invalid params: delivery.url must be an https address")
+    return kind, arguments, url, delivery
 
 
 def _ttl(params: dict) -> timedelta:
@@ -293,17 +298,20 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
               valid: Callable) -> dict:
     kind, arguments, url, delivery = _request(params, valid)
     try:
-        sender.check(url)
+        host = sender.check(url)
     except Refused as exc:
         raise EventError(-32602, f"Invalid params: delivery.url: {exc.reason}") from None
     key = signing_key(delivery.get("secret"))
     cursor = params.get("cursor")
     if cursor is not None and not (isinstance(cursor, str) and cursor.isascii() and cursor.isdigit() and len(cursor) < 19):
         raise EventError(-32602, "Invalid params: cursor must be one this server gave, or null")
+    max_age = params.get("maxAgeMs")
+    if max_age is not None and not (type(max_age) is int and max_age >= 0):
+        raise EventError(-32602, "Invalid params: maxAgeMs must be a number of milliseconds")
     ttl, now = _ttl(params), utcnow()
     if hit(db, f"events:{user_id}", int(time.time() // 60)) > SUBSCRIBES_A_MINUTE:
         db.commit()
-        raise EventError(-32025, "ResourceExhausted: too many subscribe calls, try again in a minute", {"limit": "rate"})
+        raise EventError(EXHAUSTED, "ResourceExhausted: too many subscribe calls, try again in a minute", {"limit": "rate"})
     db.execute(delete(EventSubscription).where(EventSubscription.user_id == user_id, EventSubscription.expires_at <= now))
     db.commit()
 
@@ -312,7 +320,7 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
     def full() -> None:
         count = db.scalar(select(func.count()).select_from(EventSubscription).where(EventSubscription.user_id == user_id))
         if count >= MAX_SUBSCRIPTIONS and db.get(EventSubscription, ident) is None:
-            raise EventError(-32025, "ResourceExhausted: too many subscriptions",
+            raise EventError(EXHAUSTED, "ResourceExhausted: too many subscriptions",
                              {"limit": "subscriptions", "max": MAX_SUBSCRIPTIONS})
 
     full()
@@ -320,16 +328,29 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
                                                             EventSubscription.url == url).limit(1)) is not None
     db.commit()  # no connection held while the endpoint answers
     if not verified:
-        _verify(sender, url, ident, key)
+        if hit(db, f"events-host:{host}"[:64], int(time.time() // 60)) > SUBSCRIBES_A_MINUTE:
+            db.commit()
+            raise EventError(EXHAUSTED, "ResourceExhausted: too many verifications for this host", {"limit": "rate"})
+        db.commit()
+        _verify(sender, url, ident, key, user_id)
     head = kind.head(db, user_id)
+    floor = 0  # replay starts no earlier than maxAgeMs ago
+    if cursor is not None and max_age is not None:
+        floor = kind.head(db, user_id, now - timedelta(milliseconds=min(max_age, 10**12)))
+    gone = False
+    if cursor is not None and not kind.passes and 0 < int(cursor) <= head:
+        at = kind.after(db, user_id, {}, int(cursor) - 1)
+        gone = not at or at[0].position != int(cursor)
     db.commit()
     locks.lock_account(db, user_id)  # one at a time from here to the commit: the count holds, whatever ran meanwhile
     full()
     row = db.get(EventSubscription, ident)
     truncated = False
     if row is None:
+        start = head if cursor is None else min(int(cursor), head)
+        truncated = gone or floor > start
         row = EventSubscription(id=ident, user_id=user_id, name=kind.name, arguments=arguments, url=url,
-                                cursor=head if cursor is None else min(int(cursor), head), created_at=now)
+                                cursor=max(start, floor), created_at=now)
         db.add(row)
     else:
         truncated = row.skipped
@@ -350,11 +371,13 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
 
 
 def unsubscribe(db: Session, user_id: int, params: dict, valid: Callable) -> dict:
-    """Idempotent, and only ever the caller's own: the key includes the person."""
+    """Only ever the caller's own: the key includes the person."""
     kind, arguments, url, _ = _request(params, valid)
-    db.execute(delete(EventSubscription).where(EventSubscription.user_id == user_id,
-                                               EventSubscription.id == subscription_id(user_id, url, kind.name, arguments)))
+    gone = db.execute(delete(EventSubscription).where(
+        EventSubscription.user_id == user_id, EventSubscription.id == subscription_id(user_id, url, kind.name, arguments)))
     db.commit()
+    if not gone.rowcount:
+        raise EventError(NOT_FOUND, "NotFound: no such subscription", {"kind": "subscription"})
     return {"resultType": "complete"}
 
 
@@ -405,8 +428,10 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
     kind = TYPES.get(row.name)
     # Access is rechecked at delivery: a revoked app or token, or a type that is gone, ends the subscription.
     if not keys or kind is None or not Credential(row.credential_kind, row.credential_id).alive(db, user_id):
-        db.execute(delete(EventSubscription).where(EventSubscription.id == ident))
         db.commit()
+        if not keys or _terminate(sender, url, ident, keys, kind is None, user_id):
+            db.execute(delete(EventSubscription).where(EventSubscription.id == ident))
+            db.commit()
         return 0
     if row.retry_after and oauth_server._aware(row.retry_after) > now:
         return 0
@@ -427,19 +452,25 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
         left = BUDGET_SECONDS - (time.monotonic() - started)
         if left < MIN_SEND_SECONDS:
             break
-        event_id = f"evt_{item.position}_{ident[4:]}"
-        body = json.dumps({"eventId": event_id, "name": kind.name, "timestamp": item.timestamp, "data": item.data,
+        # one message is one event on one subscription: the same id on every retry, and not made from the eventId
+        message_id = "msg_" + hmac.new(server_secret.encode(), f"{ident}:{item.position}".encode(), "sha256").hexdigest()[:32]
+        body = json.dumps({"eventId": f"evt_{kind.name}_{item.position}", "name": kind.name, "timestamp": item.timestamp, "data": item.data,
                            "cursor": str(item.position)}, separators=(",", ":"), ensure_ascii=False).encode()
+        if not live():
+            break
         try:
-            status = _attempt(sender, url, ident, keys, event_id, body, min(left, TIMEOUT_SECONDS), live)
+            status, _ = sender.post(url, ident, keys, message_id, body, min(left, TIMEOUT_SECONDS), owner=user_id)
         except NotSent:
             break
+        except (httpx.HTTPError, Refused) as exc:
+            status = None
+            log.info("event delivery failed: %s", type(exc).__name__)  # never the address: it can carry a secret
         accepted = status is not None and 200 <= status < 300
         values = {"cursor": item.position, "attempts": 0, "retry_after": None}
         if not accepted and status not in (410, 413):  # those two are never retried
             attempts += 1
             if attempts < GIVE_UP_AFTER:
-                _save(db, ident, attempts=attempts, retry_after=utcnow() + min(RETRY_AFTER * 2 ** (attempts - 1), RETRY_AT_MOST))
+                _save(db, ident, attempts=attempts, retry_after=utcnow() + RETRY_AFTER * 2 ** (attempts - 1))
                 break
         if not accepted:
             values["skipped"] = True  # dropped for good: the next refresh says so (truncated)
@@ -452,20 +483,28 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
     return sent
 
 
-def _attempt(sender, url, ident, keys, event_id, body, timeout, live: Callable[[], bool]) -> int | None:
-    """One delivery, with one quick retry for a failure that may pass."""
-    status = None
-    for again in (False, True):
-        if not live():
-            raise NotSent("the subscription ended")
-        try:
-            status, _ = sender.post(url, ident, keys, event_id, body, timeout / 2)
-        except (httpx.HTTPError, Refused) as exc:
-            status = None
-            log.info("event delivery failed: %s", type(exc).__name__)  # never the address: it can carry a secret
-        if status is not None and (status < 500 and status != 429):
-            break
-    return status
+def _terminate(sender: Sender, url: str, ident: str, keys: list[bytes], type_gone: bool, user_id: int) -> bool:
+    """Tell the endpoint the subscription is over (one try). False: nothing was sent, ask again later."""
+    error = ({"code": NOT_FOUND, "message": "NotFound", "data": {"kind": "event"}} if type_gone else
+             {"code": FORBIDDEN, "message": "Forbidden", "data": {"reason": "Access revoked"}})
+    body = json.dumps({"type": "terminated", "error": error}, separators=(",", ":")).encode()
+    try:
+        sender.post(url, ident, keys, f"msg_terminated_{secrets.token_hex(12)}", body, owner=user_id)
+    except NotSent:
+        return False
+    except (Refused, httpx.HTTPError) as exc:
+        log.info("terminated notice not delivered: %s", type(exc).__name__)
+    return True
+
+
+def end_all(db: Session, sender: Sender, server_secret: str, user_id: int) -> None:
+    """The account is about to be erased: tell each endpoint first."""
+    rows = db.scalars(select(EventSubscription).where(EventSubscription.user_id == user_id)).all()
+    ending = [(r.url, r.id, _open(server_secret, r.secret)) for r in rows]
+    db.commit()
+    for url, ident, key in ending:
+        if key:
+            _terminate(sender, url, ident, [key], False, user_id)
 
 
 def _save(db: Session, ident: str, **values) -> None:

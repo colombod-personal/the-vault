@@ -1570,11 +1570,11 @@ Code: `vault/events.py`, `vault/webhook_sender.py`; tests: `tests/test_mcp_event
 | Threat | Mitigation |
 |---|---|
 | SSRF, DNS rebinding | https on 443 only, plain host names (no address literals, no userinfo); every resolved address public; the connection goes to the checked address with the host name for TLS; no redirects, no proxy; checked at each send |
-| A slow or dripping receiver ties up the server | each send has a wall-clock limit that closes the connection, whatever stage it is at (a DNS lookup still in progress ends with the system resolver's own limit); 8 sends at once across everyone, more are put off; 8 seconds per dispatch |
-| Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 10 subscriptions a person, counted under the account lock |
+| A slow or dripping receiver ties up the server | each send has a wall-clock limit that closes the connection, whatever stage it is at (a DNS lookup still in progress ends with the system resolver's own limit); 8 sends at once across everyone and 2 per account, more are put off; 8 seconds per dispatch |
+| Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 30 verifications a minute per destination host, 10 subscriptions a person, counted under the account lock |
 | Response oracle | only the challenge is read (64 KiB, never decompressed); errors are fixed words |
 | A read-only connection sends data out | it can only send what it can already read; payloads hold ids and facts, no list, file name or deck name |
-| Continued delivery after revocation | the grant or token is checked at every dispatch; gone or expired ends the subscription; no unlimited lifetime |
+| Continued delivery after revocation | the grant or token is checked at every dispatch; gone or expired ends the subscription, with one `terminated` notice that carries no data; no unlimited lifetime |
 | Cross-person tampering or reading | the key includes the person; another person's deck id matches nothing and says nothing |
 | Stored signing keys | encrypted with a key derived from the server secret; never exported; deleted with the account |
 | Web session misuse (CSRF) | subscribing needs a bearer credential, not the session cookie |

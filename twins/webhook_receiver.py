@@ -1,13 +1,13 @@
-"""Twin of the callback endpoint ChatGPT and dots give an MCP server in ``events/subscribe`` (``vault/events.py``).
+"""Twin of a callback endpoint for MCP webhook events (``vault/events.py``).
 
-What it enforces, from OpenAI's "MCP Events" page (developers.openai.com/plugins/build/mcp-events, read 2026-12-31; **not yet
-compared with the live service**, so treat this twin as the documentation's reading):
+What it enforces, from the Events extension (modelcontextprotocol/ext-events, Beta; **not compared with a live client**):
 
 - ``webhook-id``, ``webhook-timestamp``, ``webhook-signature`` and ``X-MCP-Subscription-Id`` on every POST; the signature is
   Standard Webhooks' HMAC-SHA256 of ``id.timestamp.body`` with one of the secrets given to it, otherwise 401.
 - A timestamp more than 5 minutes old is refused; a body over 256 KiB answers 413.
 - ``{"type": "verification", "challenge": c}`` is answered ``200 {"challenge": c}``.
-- An event's ``webhook-id`` equals its ``eventId``; a repeated one is acknowledged and not recorded twice.
+- ``webhook-id`` names the message, not the event: a repeated one is acknowledged and not recorded twice.
+- A ``{"type": "terminated"}`` envelope is recorded in ``terminated``.
 """
 
 from __future__ import annotations
@@ -33,12 +33,16 @@ class WebhookReceiverTwin(Twin):
         super().__init__()
         self.secrets: list[str] = []
         self.events: list[dict] = []
+        self.terminated: list[dict] = []
+        self.seen: set[str] = set()
         self.verifications = 0
         self.route("POST", HOST, "/mcp-events/{callback}", self._receive)
 
     def reset(self) -> None:
         super().reset()
         self.events.clear()
+        self.terminated.clear()
+        self.seen.clear()
         self.verifications = 0
 
     def signed_by(self, req: Request) -> list[str]:
@@ -60,8 +64,9 @@ class WebhookReceiverTwin(Twin):
         if body.get("type") == "verification":
             self.verifications += 1
             return json_response(200, {"challenge": body["challenge"]})
-        if req.headers.get("webhook-id") != body.get("eventId"):
-            return self.error(400, "bad_id", "webhook-id is not the eventId")
-        if body["eventId"] not in [e["eventId"] for e in self.events]:
-            self.events.append({**body, "subscription": req.headers["x-mcp-subscription-id"]})
+        if req.headers["webhook-id"] in self.seen:
+            return json_response(200, {})
+        self.seen.add(req.headers["webhook-id"])
+        (self.terminated if body.get("type") == "terminated" else self.events).append(
+            {**body, "subscription": req.headers["x-mcp-subscription-id"]})
         return json_response(200, {})

@@ -1,6 +1,6 @@
-"""MCP Events: webhook subscriptions for ChatGPT and dots (``vault/events.py``, docs/mcp-extensions.md).
+"""MCP Events: webhook subscriptions of the standard Events extension (``vault/events.py``, docs/mcp-extensions.md).
 
-Driven the way the host does it, against the twin receiver (``twins/webhook_receiver.py``).
+Driven as a modern client does it, against the twin receiver (``twins/webhook_receiver.py``).
 """
 
 import base64
@@ -22,7 +22,7 @@ from tests.test_mcp_modern import ok as result
 from tests.test_mcp_oauth import app, make_client, universe  # noqa: F401 - fixtures
 from twins.webhook_receiver import CALLBACK
 from vault import events, privacy, retention
-from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange, User, utcnow
+from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange, OAuthGrant, User, utcnow
 
 CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -64,16 +64,38 @@ def dispatch(app):
         return events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, db.scalar(select(User.id)))
 
 
-def test_both_eras_declare_events_and_list_webhook_only_types(host):
-    for caps in (result(host.modern("server/discover"))["capabilities"], host.initialize({})["capabilities"]):
-        assert caps["events"] == {} and "io.modelcontextprotocol/events" in caps["extensions"]
+def test_only_the_standard_extension_is_declared_and_only_from_the_revision_that_has_it(host):
+    caps = result(host.modern("server/discover"))["capabilities"]
+    assert caps["extensions"]["io.modelcontextprotocol/events"] == {} and "events" not in caps
+    assert "io.modelcontextprotocol/events" not in host.initialize({})["capabilities"]["extensions"]
+    assert host.mcp("events/list").json()["error"]["code"] == -32601
     listed = result(host.modern("events/list"))["events"]
     assert [e["name"] for e in listed] == ["collection.changed", "deck.changed", "legality.changed"]
     assert all(e["delivery"] == ["webhook"] and e["inputSchema"]["type"] == "object" for e in listed)
 
 
+def test_the_standard_errors_for_headers_delivery_modes_and_unknown_subscriptions(host, receiver):
+    missing = host.modern("events/subscribe", params(), drop=("mcp-name",))
+    assert missing.status_code == 400 and missing.json()["error"]["code"] == -32020
+    for method in ("events/poll", "events/stream"):
+        assert host.modern(method, {"name": "deck.changed"}).json()["error"]["code"] == -32026
+    pushed = {**params(), "delivery": {"mode": "push", "url": CALLBACK}}
+    assert host.modern("events/subscribe", pushed).json()["error"]["data"] == {"feature": "deliveryMode", "value": "push"}
+    assert host.modern("events/unsubscribe", params()).json()["error"]["code"] == -32023
+
+
+def test_max_age_bounds_the_replay_and_says_so(host, receiver, app):
+    save_deck(host, "Old")
+    with app.state.db.sessions() as db:
+        db.execute(update(DeckVersion).values(created_at=utcnow() - timedelta(days=7)))
+        db.commit()
+    save_deck(host, "New", "1 Shock\n")
+    made = result(host.modern("events/subscribe", params(cursor="0", maxAgeMs=300_000)))
+    assert made["truncated"] is True and len(receiver.events) == 1
+
+
 def test_subscribing_verifies_the_callback_then_a_change_is_delivered_once_and_signed(host, receiver):
-    made = result(host.mcp("events/subscribe", params()))
+    made = result(host.modern("events/subscribe", params()))
     assert made["id"].startswith("sub_") and made["refreshBefore"].endswith("Z") and receiver.verifications == 1
     assert receiver.events == []
     deck = save_deck(host)
@@ -86,23 +108,22 @@ def test_subscribing_verifies_the_callback_then_a_change_is_delivered_once_and_s
 
 
 def test_a_failed_delivery_is_sent_again_and_after_unsubscribe_nothing_is(host, receiver, universe, app):
-    result(host.mcp("events/subscribe", params()))
-    receiver.fail_next("/mcp-events/*", status=500, times=2)  # the try and its retry
+    result(host.modern("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500)
     save_deck(host, "First")
     assert receiver.events == []
     save_deck(host, "Second", "1 Shock\n")
     assert receiver.events == []  # too soon to try again
     wait_over(app)
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     assert [e["data"]["change"] for e in receiver.events] == ["saved", "saved"]
-    result(host.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))
-    result(host.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))  # idempotent
+    result(host.modern("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))
     save_deck(host, "Third", "1 Opt\n")
     assert len(receiver.events) == 2
 
 
 def test_a_collection_import_is_an_event_without_the_file_name(host, receiver, app):
-    result(host.mcp("events/subscribe", params("collection.changed")))
+    result(host.modern("events/subscribe", params("collection.changed")))
     import_csv(host, filename="private.csv")
     (event,) = receiver.events
     assert event["name"] == "collection.changed" and set(event["data"]) == {"change_id", "kind", "copies"}
@@ -111,7 +132,7 @@ def test_a_collection_import_is_an_event_without_the_file_name(host, receiver, a
 
 def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app):
     import_csv(host)
-    result(host.mcp("events/subscribe", params("legality.changed")))
+    result(host.modern("events/subscribe", params("legality.changed")))
     with app.state.db.sessions() as db:
         entry = db.scalar(select(Entry).limit(1))
         db.merge(Card(scryfall_id=entry.scryfall_id or "owned", oracle_id="mine", name="Owned Card", set_code="x",
@@ -120,7 +141,7 @@ def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app
         for oracle in ("mine", "not-mine"):
             db.add(LegalityChange(oracle_id=oracle, format="commander", old="legal", new="banned", observed_on=date(2026, 12, 1)))
         db.commit()
-    result(host.mcp("events/subscribe", params("legality.changed")))  # a refresh sends what the daily job found
+    result(host.modern("events/subscribe", params("legality.changed")))  # a refresh sends what the daily job found
     (event,) = receiver.events
     assert event["data"]["name"] == "Owned Card" and event["data"]["new"] == "banned"
     (block,) = event["data"]["provenance"]
@@ -138,27 +159,29 @@ def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app
     ({"delivery": {"url": "http://receiver.example.com/x", "secret": SECRET}}, -32602),
     ({"delivery": {"url": "https://127.0.0.1/x", "secret": SECRET}}, -32602),
     ({"delivery": {"url": CALLBACK, "secret": "hunter2"}}, -32602),
-    ({"delivery": {"url": CALLBACK, "secret": OTHER_SECRET}}, -32015),  # the endpoint does not echo the challenge
+    ({"delivery": {"url": CALLBACK, "secret": OTHER_SECRET}}, -32027),  # the endpoint does not echo the challenge
 ])
 def test_what_is_refused(host, receiver, app, change, code):
-    assert host.mcp("events/subscribe", {**params(), **change}).json()["error"]["code"] == code
+    assert host.modern("events/subscribe", {**params(), **change}).json()["error"]["code"] == code
     with app.state.db.sessions() as db:
         assert db.scalar(select(EventSubscription.id)) is None
 
 
 def test_revoking_the_connection_ends_the_subscription(host, receiver, app):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         db.execute(update(EventSubscription).values(credential_id=999_999))
         db.commit()
     assert dispatch(app) == 0
     with app.state.db.sessions() as db:
         assert db.scalar(select(EventSubscription.id)) is None
+    (notice,) = receiver.terminated
+    assert notice["error"]["code"] == -32024
 
 
 def test_ttl_is_bounded_and_never_infinite(host, receiver):
     for asked, low, high in ((None, 23, 25), (1, 0, 0.2), (10**15, 23, 25)):
-        made = result(host.mcp("events/subscribe", params(ttlMs=asked)))
+        made = result(host.modern("events/subscribe", params(ttlMs=asked)))
         hours = (__import__("datetime").datetime.fromisoformat(made["refreshBefore"].replace("Z", "+00:00")) - utcnow()) / timedelta(hours=1)
         assert low <= hours <= high, asked
 
@@ -177,22 +200,23 @@ def test_the_signature_is_standard_webhooks():
 
 
 def test_nobody_else_can_end_or_read_a_subscription(host, receiver, app, make_client):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     deck = save_deck(host, "Mine")
     other = make_client()
     other.connect(write=True, scope="read write", email="other@example.com")
-    result(other.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))  # same key but for the person
+    theirs = other.modern("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}})  # same key but for the person
+    assert theirs.json()["error"]["code"] == -32023
     with app.state.db.sessions() as db:
         assert len(list(db.scalars(select(EventSubscription)))) == 1
     receiver.events.clear()
     watching = {**params(), "arguments": {"deck_id": deck["id"]}}
-    result(other.mcp("events/subscribe", watching))  # someone else's deck id: accepted, and it never fires
+    result(other.modern("events/subscribe", watching))  # someone else's deck id: accepted, and it never fires
     assert not host.tool("update_deck", deck_id=deck["id"], name="Mine", text="1 Shock\n")["result"]["isError"]
     assert len(receiver.events) == 1  # only the owner's subscription heard it
 
 
 def test_the_export_lists_subscriptions_without_secrets_and_erasure_removes_them(host, receiver, app):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         user = db.scalar(select(User))
         archive = zipfile.ZipFile(io.BytesIO(privacy.export_archive(db, user)))
@@ -209,8 +233,8 @@ def wait_over(app):
 
 
 def test_an_event_given_up_on_takes_spaced_tries_and_the_next_refresh_says_so(host, receiver, app):
-    result(host.mcp("events/subscribe", params()))
-    receiver.fail_next("/mcp-events/*", status=500, times=2 * events.GIVE_UP_AFTER)
+    result(host.modern("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500, times=events.GIVE_UP_AFTER)
     save_deck(host, "Lost")
     for n in range(2, events.GIVE_UP_AFTER + 1):
         with app.state.db.sessions() as db:
@@ -218,17 +242,17 @@ def test_an_event_given_up_on_takes_spaced_tries_and_the_next_refresh_says_so(ho
             assert row.attempts == n - 1 and row.retry_after is not None
         wait_over(app)
         assert dispatch(app) == 0
-    made = result(host.mcp("events/subscribe", params()))
+    made = result(host.modern("events/subscribe", params()))
     assert made["truncated"] is True and receiver.events == []
-    assert result(host.mcp("events/subscribe", params()))["truncated"] is False
+    assert result(host.modern("events/subscribe", params()))["truncated"] is False
 
 
 def test_the_limit_holds_when_others_subscribe_while_the_endpoint_is_verified(host, receiver, app, monkeypatch):
     monkeypatch.setattr(events, "MAX_SUBSCRIPTIONS", 1)
     real = events._verify
 
-    def verify_while_another_lands(sender, url, ident, key):
-        real(sender, url, ident, key)
+    def verify_while_another_lands(sender, url, ident, key, user_id):
+        real(sender, url, ident, key, user_id)
         with app.state.db.sessions() as db:
             user_id = db.scalar(select(User.id))
             db.add(EventSubscription(id="sub_other", user_id=user_id, name="deck.changed", arguments={}, url=url + "/x",
@@ -237,14 +261,14 @@ def test_the_limit_holds_when_others_subscribe_while_the_endpoint_is_verified(ho
             db.commit()
 
     monkeypatch.setattr(events, "_verify", verify_while_another_lands)
-    assert host.mcp("events/subscribe", params()).json()["error"]["code"] == -32025
+    assert host.modern("events/subscribe", params()).json()["error"]["code"] == -32025
 
 
 def test_a_change_still_being_written_is_waited_for_not_skipped(host, receiver, app):
     """Ids are given out before they are committed: a later one must not move the cursor past an earlier one in flight."""
     deck = save_deck(host, "One")
     other = save_deck(host, "Two", "1 Shock\n")
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     writer = app.state.db.sessions()
     writer.add(DeckVersion(deck_id=deck["id"], text="1 Opt\n", fingerprint="f1", source="edited", created_at=utcnow()))
     writer.flush()  # holds the lower id, uncommitted
@@ -291,7 +315,7 @@ def test_an_address_that_does_not_connect_is_not_the_only_one_tried(monkeypatch)
 
 def test_a_deck_still_being_created_is_waited_for_too(host, receiver, app):
     deck = save_deck(host, "One")
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         user_id = db.scalar(select(User.id))
     writer = app.state.db.sessions()
@@ -316,21 +340,21 @@ def test_a_deck_still_being_created_is_waited_for_too(host, receiver, app):
 
 
 def test_a_refresh_does_not_start_the_tries_again(host, receiver, app):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     receiver.fail_next("/mcp-events/*", status=500, times=2)
     save_deck(host, "Stuck")
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         row = db.scalar(select(EventSubscription))
         assert row.attempts == 1 and row.retry_after is not None
 
 
 def test_a_ban_from_before_the_card_was_owned_is_not_news(host, receiver, app):
-    result(host.mcp("events/subscribe", params("legality.changed")))
+    result(host.modern("events/subscribe", params("legality.changed")))
     with app.state.db.sessions() as db:
         db.add(LegalityChange(oracle_id="later", format="commander", old="legal", new="banned", observed_on=date(2026, 12, 1)))
         db.commit()
-    result(host.mcp("events/subscribe", params("legality.changed")))  # checked while not owned: passed over
+    result(host.modern("events/subscribe", params("legality.changed")))  # checked while not owned: passed over
     import_csv(host)
     with app.state.db.sessions() as db:
         entry = db.scalar(select(Entry).limit(1))
@@ -338,12 +362,12 @@ def test_a_ban_from_before_the_card_was_owned_is_not_news(host, receiver, app):
                       updated_at=utcnow()))
         db.execute(update(Entry).where(Entry.id == entry.id).values(scryfall_id="later-print"))
         db.commit()
-    result(host.mcp("events/subscribe", params("legality.changed")))
+    result(host.modern("events/subscribe", params("legality.changed")))
     assert receiver.events == []
 
 
 def test_expired_subscriptions_are_deleted_by_the_daily_job(host, receiver, app):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         db.execute(update(EventSubscription).values(expires_at=utcnow() - timedelta(seconds=1)))
         db.commit()
@@ -384,7 +408,7 @@ def test_a_receiver_that_drips_its_headers_gives_its_slot_back():
 
 
 def test_unsubscribing_while_a_batch_goes_out_stops_the_rest(host, receiver, app, monkeypatch):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     with app.state.db.sessions() as db:
         user_id = db.scalar(select(User.id))
         deck = Deck(user_id=user_id, name="Two changes", text="1 Opt\n")
@@ -409,16 +433,16 @@ def test_unsubscribing_while_a_batch_goes_out_stops_the_rest(host, receiver, app
 
 @pytest.mark.parametrize("status", [410, 413])
 def test_an_event_the_receiver_refuses_for_good_is_reported_as_missing(host, receiver, status):
-    result(host.mcp("events/subscribe", params()))
+    result(host.modern("events/subscribe", params()))
     receiver.fail_next("/mcp-events/*", status=status)
     save_deck(host, "Refused")
-    assert result(host.mcp("events/subscribe", params()))["truncated"] is True and receiver.events == []
+    assert result(host.modern("events/subscribe", params()))["truncated"] is True and receiver.events == []
 
 
 def test_a_long_import_does_not_hold_a_save_for_every_subscription(host, receiver, app):
     for arguments in ({}, {"format": "commander"}, {"format": "modern"}):
-        result(host.mcp("events/subscribe", {**params("legality.changed" if arguments else "deck.changed"), "arguments": arguments}))
-    result(host.mcp("events/subscribe", params("collection.changed")))
+        result(host.modern("events/subscribe", {**params("legality.changed" if arguments else "deck.changed"), "arguments": arguments}))
+    result(host.modern("events/subscribe", params("collection.changed")))
     deck = save_deck(host, "One")
     with app.state.db.sessions() as db:
         user_id = db.scalar(select(User.id))
@@ -431,3 +455,38 @@ def test_a_long_import_does_not_hold_a_save_for_every_subscription(host, receive
     writer.rollback()
     writer.close()
     assert deck["id"]
+
+
+@pytest.mark.parametrize("how", ["oauth revoke", "account deletion", "read scope lost"])
+def test_losing_access_ends_the_subscription_with_a_terminated_notice(host, receiver, app, how):
+    result(host.modern("events/subscribe", params()))
+    if how == "oauth revoke":
+        res = host.api.post("/oauth/revoke", data={"token": host.tokens["refresh_token"], "client_id": host.client_id})
+        assert res.status_code == 200
+    elif how == "account deletion":
+        with app.state.db.sessions() as db:
+            events.end_all(db, app.state.webhooks, app.state.settings.session_secret, db.scalar(select(User.id)))
+    else:
+        with app.state.db.sessions() as db:
+            db.execute(update(OAuthGrant).values(access_scopes="write"))
+            db.commit()
+        dispatch(app)
+    (notice,) = receiver.terminated
+    assert notice["error"]["code"] == -32024
+
+
+@pytest.mark.parametrize("change", [{"arguments": []}, {"arguments": False}, {"delivery": {}},
+                                    {"name": "legality.changed", "arguments": {"format": "x" * 41}}])
+def test_arguments_and_the_callback_must_be_what_the_schema_says(host, receiver, change):
+    assert host.modern("events/subscribe", {**params(), **change}).json()["error"]["code"] == -32602
+
+
+def test_a_cursor_whose_row_is_gone_says_events_were_skipped(host, receiver, app):
+    deck = save_deck(host)
+    made = result(host.modern("events/subscribe", params()))
+    result(host.modern("events/unsubscribe", params()))
+    with app.state.db.sessions() as db:
+        db.execute(delete(DeckVersion).where(DeckVersion.deck_id == deck["id"]))
+        db.commit()
+    save_deck(host, "Later", "1 Shock\n")
+    assert result(host.modern("events/subscribe", params(cursor=made["cursor"])))["truncated"] is True

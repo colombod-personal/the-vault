@@ -24,7 +24,8 @@ META_CLIENT = "io.modelcontextprotocol/clientInfo"
 META_CAPS = "io.modelcontextprotocol/clientCapabilities"
 META_SERVER = "io.modelcontextprotocol/serverInfo"
 # the source of the Mcp-Name header, for the methods that must carry it
-NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+NAMED = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri",
+         "events/subscribe": "name", "events/unsubscribe": "name", "events/poll": "name", "events/stream": "name"}
 # results that carry caching hints (``ttlMs``, ``cacheScope``); everything is behind sign-in and the tool list depends on the token's
 # scopes, so the scope is private, and the time short: a deploy can change a list.
 CACHEABLE = {"server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read",
@@ -116,12 +117,13 @@ def supported() -> list[str]:
     return [*SUPPORTED, *PROTOCOL_VERSIONS]
 
 
-def capabilities() -> dict:
-    """What the server offers, in both eras. ``events`` is the key ChatGPT and dots read (the draft they implement); the
-    ``extensions`` entry is SEP-3415's. Skills are SEP-2640's."""
+def capabilities(modern: bool = True) -> dict:
+    """What the server offers. Skills are SEP-2640's; Events (SEP-3415) is defined for this revision and later only."""
+    extensions = {"io.modelcontextprotocol/skills": {}}
+    if modern:
+        extensions["io.modelcontextprotocol/events"] = {}
     return {"tools": {"listChanged": False}, "prompts": {"listChanged": False},
-            "resources": {"listChanged": False, "subscribe": False}, "events": {},
-            "extensions": {"io.modelcontextprotocol/skills": {}, "io.modelcontextprotocol/events": {}}}
+            "resources": {"listChanged": False, "subscribe": False}, "extensions": extensions}
 
 
 def discover_result(server_info: dict, instructions: str) -> dict:
