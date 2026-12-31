@@ -642,6 +642,8 @@ class EventSubscription(Base):
     previous_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cursor: Mapped[int] = mapped_column(BigInteger)  # the last row delivered
     attempts: Mapped[int] = mapped_column(Integer, default=0)  # failed tries at the next one
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # no try before this, after a failure
+    skipped: Mapped[bool] = mapped_column(Boolean, default=False)  # an event was given up on since the last refresh
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

@@ -1570,7 +1570,8 @@ Code: `vault/events.py`; tests: `tests/test_mcp_events.py`.
 | Threat | Mitigation |
 |---|---|
 | SSRF, DNS rebinding | https on 443 only, plain host names (no address literals, no userinfo); every resolved address public; the connection goes to the checked address with the host name for TLS; no redirects, no proxy; checked at each send |
-| Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 10 subscriptions a person |
+| A slow or dripping receiver ties up the server | each send has a wall-clock limit, DNS included; 8 sends at once across everyone, more are put off; 8 seconds per dispatch |
+| Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 10 subscriptions a person, counted under the account lock |
 | Response oracle | only the challenge is read (64 KiB, never decompressed); errors are fixed words |
 | A read-only connection sends data out | it can only send what it can already read; payloads hold ids and facts, no list, file name or deck name |
 | Continued delivery after revocation | the grant or token is checked at every dispatch; gone or expired ends the subscription; no unlimited lifetime |
@@ -1579,6 +1580,11 @@ Code: `vault/events.py`; tests: `tests/test_mcp_events.py`.
 | Web session misuse (CSRF) | subscribing needs a bearer credential, not the session cookie |
 
 Open risks: delivery is at least once (receivers drop repeats by `webhook-id`); two requests at once can send the same event;
-a slow receiver adds up to 8 seconds to the person's own change; a slow DNS answer is not bounded by that budget.
+a slow receiver adds up to about 8 seconds to the person's own change, and a few accounts with slow receivers can fill the 8
+send slots, which delays (does not drop) other people's events.
 
-Security review before merge: **not done yet**. The pull request stays a draft until someone who did not write it has reviewed it.
+Security review before merge: a read by a separate agent of the session that wrote it (not a session independent of it, as
+AGENTS.md section 10 asks) found seven defects, all fixed in the same pull request: slow-receiver exhaustion, the
+subscription limit under concurrency, events lost to out-of-order ids, events dropped by a short outage, one address tried,
+an out-of-range `deck_id` stopping delivery, and an over-long URL. **An independent review is still owed**; the pull
+request stays a draft until then.

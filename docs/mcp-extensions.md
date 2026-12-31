@@ -53,10 +53,11 @@ Choices, and why:
 - **Where ChatGPT's draft and SEP-3415 differ, ChatGPT wins**: `webhook-id` is the `eventId` (made unique per subscription),
   the callback error is `-32015`, the capability key is `events`.
 - **No worker and no queue.** The cursor is a row id in a table that already exists. What is pending is sent after a request
-  that changed something, and at every subscribe or refresh. A failed delivery is read again; after 8 tries it is skipped.
-  So a legality change found by the daily job arrives at the next refresh (at most 24 hours; 1 hour by default) or change.
+  that changed something, and at every subscribe or refresh. A failed delivery is tried again no sooner than 30 seconds
+  later, doubling up to 30 minutes; after 8 tries it is skipped and the next refresh answers `truncated: true`. Before
+  reading, the sender waits for writers in flight, because row ids are not committed in order. So a legality change found by the daily job arrives at the next refresh (at most 24 hours; 1 hour by default) or change.
 - **Limits**: 10 subscriptions a person; lifetime 1 hour by default, 5 minutes to 24 hours, never unlimited; 30 subscribe calls
-  a minute; 8 seconds of delivery added to a change, at most.
+  a minute; about 8 seconds of delivery added to a change, at most; 8 sends at once across everyone.
 - A deck deleted is not an event, and a `deck.changed` a dot caused itself is delivered too: an instruction that edits decks on
   `deck.changed` can loop.
 

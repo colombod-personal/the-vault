@@ -5,9 +5,12 @@ Driven the way the host does it, against the twin receiver (``twins/webhook_rece
 
 import base64
 import json
+import time
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
@@ -17,7 +20,7 @@ from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
 from twins.mcp_client import McpClient
 from twins.webhook_receiver import CALLBACK
 from vault import events
-from vault.models import Card, Entry, EventSubscription, LegalityChange, utcnow
+from vault.models import Card, DeckVersion, Entry, EventSubscription, LegalityChange, User, utcnow
 
 CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -81,12 +84,15 @@ def test_subscribing_verifies_the_callback_then_a_change_is_delivered_once_and_s
     assert receiver.verifications == 1 and len(receiver.events) == 1  # not asked again, not sent again
 
 
-def test_a_failed_delivery_is_sent_again_and_after_unsubscribe_nothing_is(host, receiver, universe):
+def test_a_failed_delivery_is_sent_again_and_after_unsubscribe_nothing_is(host, receiver, universe, app):
     result(host.mcp("events/subscribe", params()))
     receiver.fail_next("/mcp-events/*", status=500, times=2)  # the try and its retry
     save_deck(host, "First")
     assert receiver.events == []
     save_deck(host, "Second", "1 Shock\n")
+    assert receiver.events == []  # too soon to try again
+    wait_over(app)
+    result(host.mcp("events/subscribe", params()))
     assert [e["data"]["change"] for e in receiver.events] == ["saved", "saved"]
     result(host.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))
     result(host.mcp("events/unsubscribe", {**params(), "delivery": {"url": CALLBACK}}))  # idempotent
@@ -122,6 +128,8 @@ def test_a_legality_change_reaches_only_an_owner_of_the_card(host, receiver, app
 @pytest.mark.parametrize("change, code", [
     ({"name": "nothing.happens"}, -32023),
     ({"arguments": {"deck_id": "one"}}, -32602),
+    ({"arguments": {"deck_id": 10**12}}, -32602),  # past the column: it would break the query at delivery
+    ({"delivery": {"url": CALLBACK + "?" + "a" * 2048, "secret": SECRET}}, -32602),
     ({"cursor": "abc"}, -32602),
     ({"delivery": {"url": "http://receiver.example.com/x", "secret": SECRET}}, -32602),
     ({"delivery": {"url": "https://127.0.0.1/x", "secret": SECRET}}, -32602),
@@ -140,7 +148,7 @@ def test_revoking_the_connection_ends_the_subscription(host, receiver, app):
         db.execute(update(EventSubscription).values(credential_id=999_999))
         db.commit()
         user_id = db.scalar(select(EventSubscription.user_id))
-        assert events.dispatch(db, app.state.webhooks, "test", user_id) == 0
+        assert events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id) == 0
         assert db.scalar(select(EventSubscription.id)) is None
 
 
@@ -194,3 +202,98 @@ def test_the_export_lists_subscriptions_without_secrets_and_erasure_removes_them
         text = archive.read("event_subscriptions.json").decode()
         assert CALLBACK in text and SECRET not in text and "secret" not in text
         assert privacy.purge_user(db, user.id)["event_subscriptions"] == 1
+
+
+def wait_over(app):
+    """As if the time before the next try had passed."""
+    with app.state.db.sessions() as db:
+        db.execute(update(EventSubscription).values(retry_after=None))
+        db.commit()
+
+
+def test_an_event_given_up_on_takes_spaced_tries_and_the_next_refresh_says_so(host, receiver, app):
+    result(host.mcp("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500, times=2 * events.GIVE_UP_AFTER)
+    save_deck(host, "Lost")
+    for n in range(2, events.GIVE_UP_AFTER + 1):
+        with app.state.db.sessions() as db:
+            row = db.scalar(select(EventSubscription))
+            assert row.attempts == n - 1 and row.retry_after is not None
+            user_id = row.user_id
+        wait_over(app)
+        with app.state.db.sessions() as db:
+            assert events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id) == 0
+    made = result(host.mcp("events/subscribe", params()))
+    assert made["truncated"] is True and receiver.events == []
+    assert result(host.mcp("events/subscribe", params()))["truncated"] is False
+
+
+def test_the_limit_holds_when_others_subscribe_while_the_endpoint_is_verified(host, receiver, app, monkeypatch):
+    monkeypatch.setattr(events, "MAX_SUBSCRIPTIONS", 1)
+    real = events._verify
+
+    def verify_while_another_lands(sender, url, ident, key):
+        real(sender, url, ident, key)
+        with app.state.db.sessions() as db:
+            user_id = db.scalar(select(User.id))
+            db.add(EventSubscription(id="sub_other", user_id=user_id, name="deck.changed", arguments={}, url=url + "/x",
+                                     secret=b"x", credential_kind="grant", credential_id=1, cursor=0,
+                                     expires_at=utcnow() + timedelta(hours=1)))
+            db.commit()
+
+    monkeypatch.setattr(events, "_verify", verify_while_another_lands)
+    assert error(host.mcp("events/subscribe", params()))["code"] == -32025
+
+
+def test_a_change_still_being_written_is_waited_for_not_skipped(host, receiver, app):
+    """Ids are given out before they are committed: a later one must not move the cursor past an earlier one in flight."""
+    deck = save_deck(host, "One")
+    other = save_deck(host, "Two", "1 Shock\n")
+    result(host.mcp("events/subscribe", params()))
+    writer = app.state.db.sessions()
+    writer.add(DeckVersion(deck_id=deck["id"], text="1 Opt\n", fingerprint="f1", source="edited", created_at=utcnow()))
+    writer.flush()  # holds the lower id, uncommitted
+    with app.state.db.sessions() as db:
+        db.add(DeckVersion(deck_id=other["id"], text="1 Duress\n", fingerprint="f2", source="edited", created_at=utcnow()))
+        db.commit()
+        user_id = db.scalar(select(User.id))
+
+    def send():
+        with app.state.db.sessions() as db:
+            events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
+
+    sending = threading.Thread(target=send)
+    sending.start()
+    sending.join(0.5)
+    assert sending.is_alive() and receiver.events == []
+    writer.commit()
+    writer.close()
+    sending.join(10)
+    assert [e["data"]["deck_id"] for e in receiver.events] == [deck["id"], other["id"]]
+
+
+def test_a_receiver_that_drips_is_cut_off_at_the_deadline():
+    class Slow(httpx.BaseTransport):
+        def handle_request(self, request):
+            time.sleep(3)
+            return httpx.Response(200)
+
+    started = time.monotonic()
+    with pytest.raises(httpx.TimeoutException):
+        events.Sender(transport=Slow()).post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}", timeout=0.2)
+    assert time.monotonic() - started < 2
+
+
+def test_an_address_that_does_not_connect_is_not_the_only_one_tried(monkeypatch):
+    tried = []
+
+    def send(self, request):
+        tried.append(request.url.host)
+        if len(tried) == 1:
+            raise httpx.ConnectError("no route")
+        return httpx.Response(200, content=b"{}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    sender = events.Sender(resolver=lambda host: ["2606:4700::1", "93.184.216.34"])
+    assert sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}")[0] == 200
+    assert tried == ["93.184.216.34", "2606:4700::1"]
