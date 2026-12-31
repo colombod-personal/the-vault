@@ -1004,8 +1004,11 @@ def _share_write_lock(connection, user_id: int) -> None:
 def event_rows_removed(db, user_id, name: str, ids, deck_id: int | None = None) -> None:
     """Rows an event is read from are being deleted: a subscription still owed one of them is told so (``truncated``)."""
     gone = {str(i) for i in ids}
-    for row in db.scalars(select(EventSubscription).where(EventSubscription.user_id == user_id, EventSubscription.name == name)
-                          .order_by(EventSubscription.id).with_for_update().execution_options(populate_existing=True)) if gone else ():
+    if not gone:
+        return
+    live = select(EventSubscription).where(EventSubscription.user_id == user_id, EventSubscription.name == name,
+                                           EventSubscription.expires_at > utcnow())
+    for row in db.scalars(live.order_by(EventSubscription.id).with_for_update().execution_options(populate_existing=True)):
         if row.arguments.get("deck_id", deck_id) == deck_id and (row.cursor < max(map(int, gone)) or gone & row.failed.keys()):
             row.skipped, row.failed = True, {p: v for p, v in row.failed.items() if p not in gone}
 

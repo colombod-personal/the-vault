@@ -438,7 +438,7 @@ def dispatch(db: Session, sender: Sender, server_secret: str, user_id: int) -> i
 
 
 def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, ident: str, started: float) -> int:
-    now, sent = utcnow(), 0
+    sent = 0
     row = db.get(EventSubscription, ident)
     if row is None:
         return 0
@@ -507,6 +507,8 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
             again = [tries + 1, time.time() + RETRY_AFTER.total_seconds() * 2 ** tries, before]
             failed[str(item.position)] = again
             _settle(db, ident, item.position, retry=again)
+        if status is None:
+            break  # no answer: the time left is for the other subscriptions
     else:
         if head is not None and take and len(fresh) < BATCH:
             _settle(db, ident, head, only_cursor=True)
@@ -522,7 +524,7 @@ def _settle(db: Session, ident: str, position: int, *, retry: list | None = None
             only_cursor: bool = False) -> None:
     """Record what happened to one event, on the row as it is now: another request may be delivering too."""
     row = db.get(EventSubscription, ident, with_for_update=True, populate_existing=True)
-    if row is not None and not (retry and position <= row.cursor and str(position) not in row.failed):
+    if row is not None and not ((retry or skipped) and position <= row.cursor and str(position) not in row.failed):
         failed = {p: v for p, v in row.failed.items() if only_cursor or p != str(position)}
         row.failed = {**failed, str(position): retry} if retry else failed
         row.cursor, row.skipped = max(row.cursor, position), row.skipped or skipped

@@ -23,7 +23,7 @@ from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
 from tests.test_mcp_modern import ok as result
 from tests.test_mcp_oauth import app, make_client, universe  # noqa: F401 - fixtures
 from twins.webhook_receiver import CALLBACK
-from vault import events, pinned, privacy, retention
+from vault import deck_versions, events, locks, pinned, privacy, retention
 from vault.auth import Profile, find_or_create
 from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Identity, Import, LegalityChange, OAuthGrant, RateHit, User, utcnow
 
@@ -599,7 +599,9 @@ def test_truncated_is_said_for_a_lost_event_only(host, receiver, app, make_clien
     assert result(host.modern("events/subscribe", mine))["truncated"] is False
 
 
-def test_a_failure_that_comes_after_another_request_delivered_is_ignored(host, receiver, app, monkeypatch):
+@pytest.mark.parametrize("attempts", [5, 1])
+def test_a_failure_that_comes_after_another_request_delivered_is_ignored(host, receiver, app, monkeypatch, attempts):
+    monkeypatch.setattr(events, "GIVE_UP_AFTER", attempts)  # 1: the late failure is also the last one allowed
     result(host.modern("events/subscribe", params()))
     real, calls = app.state.webhooks.post, []
 
@@ -612,7 +614,8 @@ def test_a_failure_that_comes_after_another_request_delivered_is_ignored(host, r
     monkeypatch.setattr(app.state.webhooks, "post", post)
     save_deck(host)
     with app.state.db.sessions() as db:
-        assert len(receiver.events) == 1 and db.scalar(select(EventSubscription)).failed == {}
+        row = db.scalar(select(EventSubscription))
+        assert len(receiver.events) == 1 and row.failed == {} and not row.skipped
 
 
 def test_subscribing_while_the_account_is_deleted_is_refused_cleanly(host, app, monkeypatch):
@@ -662,3 +665,53 @@ def test_the_notice_after_deletion_waits_for_a_slot_and_is_signed_with_the_old_k
     with mock.patch.object(app.state.webhooks, "post", post):
         events.notify_ended(app.state.webhooks, targets, user_id)
     assert len(receiver.terminated) == 1
+
+
+def test_an_endpoint_that_does_not_answer_leaves_time_for_the_others(host, receiver, app, monkeypatch):
+    dead = CALLBACK + "?dead"
+    result(host.modern("events/subscribe", params(url=dead)))  # created first, so served first
+    result(host.modern("events/subscribe", params()))
+    real, tried = app.state.webhooks.post, []
+
+    def post(url, *args, **kwargs):
+        if url == dead:
+            tried.append(1)
+            raise httpx.ReadTimeout("too slow")
+        return real(url, *args, **kwargs)
+    monkeypatch.setattr(app.state.webhooks, "post", post)
+    save_deck(host, "One")
+    wait_over(app)
+    save_deck(host, "Two", "1 Shock\n")  # the dead one has a retry and a new event waiting
+    assert len(receiver.events) == 2 and len(tried) == 2
+
+
+def test_an_account_can_be_deleted_while_a_deck_with_old_versions_is_saved(host, receiver, app):
+    save_deck(host)
+    result(host.modern("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        deck = db.scalar(select(Deck))
+        user_id = deck.user_id
+        db.add_all(DeckVersion(deck_id=deck.id, text="x", fingerprint=str(n), source="edited", created_at=utcnow())
+                   for n in range(deck_versions.KEEP))
+        db.commit()
+    failed = []
+
+    def purge():
+        try:
+            with app.state.db.sessions() as db:
+                locks.lock_account(db, user_id)
+                privacy.purge_user(db, user_id)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(exc)
+    with app.state.db.sessions() as db:
+        deck = db.scalar(select(Deck))
+        deck.text = "1 Shock\n"
+        db.flush()
+        other = threading.Thread(target=purge)
+        other.start()
+        time.sleep(1)  # it reaches the deck and waits
+        deck_versions.record(db, deck, "edited")
+        db.commit()
+    other.join(10)
+    with app.state.db.sessions() as db:
+        assert failed == [] and db.get(User, user_id) is None

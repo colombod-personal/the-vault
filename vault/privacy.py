@@ -256,7 +256,6 @@ def personal_data(user_id: int) -> dict:
         "oauth_codes": delete(OAuthCode).where(OAuthCode.user_id == user_id),
         "oauth_grants": delete(OAuthGrant).where(OAuthGrant.user_id == user_id),
         "api_sessions": delete(ApiSession).where(ApiSession.user_id == user_id),
-        "event_subscriptions": delete(EventSubscription).where(EventSubscription.user_id == user_id),  # MCP events webhooks
         "access_tokens": delete(AccessToken).where(AccessToken.user_id == user_id),
         "passkeys": delete(Passkey).where(Passkey.user_id == user_id),
         "idempotent_requests": delete(IdempotentRequest).where(IdempotentRequest.user_id == user_id),
@@ -273,6 +272,8 @@ def personal_data(user_id: int) -> dict:
         "recovery_items": delete(RecoveryItem).where(RecoveryItem.user_id == user_id),  # decks deleted in the last 30 days, restorable
         "reset_snapshots": delete(ResetSnapshot).where(ResetSnapshot.user_id == user_id),  # the undo of a reset: copies the person removed
         "imports": delete(Import).where(Import.user_id == user_id),
+        # MCP events webhooks: after decks and imports, the order a save takes its locks in
+        "event_subscriptions": delete(EventSubscription).where(EventSubscription.user_id == user_id),
         "collection_values": delete(CollectionValue).where(CollectionValue.user_id == user_id),
         "identities": delete(Identity).where(Identity.user_id == user_id),
         "buy_settings": delete(BuySettings).where(BuySettings.user_id == user_id),  # the country and the shops the person typed
