@@ -3,7 +3,7 @@
 The wire format is the one ChatGPT and dots implement (developers.openai.com/plugins/build/mcp-events, read 2026-12-31): the
 ``events`` capability, ``events/list``, ``events/subscribe``, ``events/unsubscribe``, Standard Webhooks signatures with
 ``webhook-id`` equal to ``eventId``, a challenge before anything is delivered, and ``-32015`` when the callback fails it. It is
-the draft behind SEP-3415; only webhook delivery is offered (docs/mcp-events.md).
+the draft behind SEP-3415; only webhook delivery is offered (docs/mcp-extensions.md).
 
 There is no background worker: what is pending is sent after a request that changed something (``dispatch``), and on every
 subscribe or refresh. Each event type reads a table that already exists and the cursor is its row id, so nothing is queued and a
@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -34,8 +35,8 @@ from sqlalchemy.orm import Session
 from . import locks, oauth_server, tokens
 from .api.schemas import MAX_ID
 from .file_fetch import Refused, check_url, public_address, system_resolver
-from .models import (AccessToken, Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange, OAuthGrant,
-                     User)
+from .models import (EVENT_WRITES_LOCK, AccessToken, Card, Deck, DeckVersion, Entry, EventSubscription, Import, LegalityChange,
+                     OAuthGrant)
 from .oauth_clients import interleaved
 from .ratelimit import hit
 
@@ -82,21 +83,13 @@ def _iso(value: datetime) -> str:
 # -- event types -----------------------------------------------------------------------------------------------------
 #
 # The cursor is a row id, and ids are not committed in the order they are given out: row 10 can appear after row 11. So
-# before reading, a reader waits for writers in flight: an insert holds a key-share lock on the row it refers to (the person
-# for an import, the deck for a version), which FOR UPDATE waits for. The lock is held until the caller commits, at once.
+# whoever inserts an import or a deck version first takes this person's write lock, shared (vault.models), and a reader takes
+# it alone: it waits for writers in flight and holds off new ids until the caller commits, at once. It holds no other lock.
 
 
-def _wait_for_writers(db: Session, query) -> None:
+def _wait_for_writers(db: Session, user_id: int) -> None:
     db.execute(text(f"SET LOCAL lock_timeout = '{locks.LOCK_TIMEOUT}'"))
-    db.execute(query.with_for_update())
-
-
-def _settle_imports(db: Session, user_id: int) -> None:
-    _wait_for_writers(db, select(User.id).where(User.id == user_id))
-
-
-def _settle_decks(db: Session, user_id: int) -> None:
-    _wait_for_writers(db, select(Deck.id).where(Deck.user_id == user_id).order_by(Deck.id))
+    db.execute(select(func.pg_advisory_xact_lock(EVENT_WRITES_LOCK, user_id)))
 
 
 @dataclass(frozen=True)
@@ -115,6 +108,7 @@ class EventType:
     payload: dict  # payloadSchema properties
     head: Callable[[Session, int], int]  # the position "from now on" starts after
     after: Callable[[Session, int, dict, int], list[Occurrence]]  # (db, user id, arguments, position), oldest first
+    passes: bool = False  # rows that don't match now never will: the cursor moves past them (a card added later is not news)
 
     def descriptor(self) -> dict:
         def schema(properties: dict, required: list[str]) -> dict:
@@ -125,24 +119,24 @@ class EventType:
 
 
 def _import_head(db: Session, user_id: int) -> int:
-    _settle_imports(db, user_id)
+    _wait_for_writers(db, user_id)
     return db.scalar(select(func.max(Import.id)).where(Import.user_id == user_id)) or 0
 
 
 def _imports(db: Session, user_id: int, arguments: dict, position: int) -> list[Occurrence]:
-    _settle_imports(db, user_id)
+    _wait_for_writers(db, user_id)
     rows = db.scalars(select(Import).where(Import.user_id == user_id, Import.id > position).order_by(Import.id).limit(BATCH))
     return [Occurrence(i.id, _iso(i.created_at), {"change_id": i.id, "kind": i.kind, "copies": i.copies}) for i in rows]
 
 
 def _deck_head(db: Session, user_id: int) -> int:
-    _settle_decks(db, user_id)
+    _wait_for_writers(db, user_id)
     return db.scalar(select(func.max(DeckVersion.id)).join(Deck, Deck.id == DeckVersion.deck_id)
                      .where(Deck.user_id == user_id)) or 0
 
 
 def _decks(db: Session, user_id: int, arguments: dict, position: int) -> list[Occurrence]:
-    _settle_decks(db, user_id)
+    _wait_for_writers(db, user_id)
     query = (select(DeckVersion).join(Deck, Deck.id == DeckVersion.deck_id)
              .where(Deck.user_id == user_id, DeckVersion.id > position))
     if "deck_id" in arguments:
@@ -186,7 +180,7 @@ TYPES: dict[str, EventType] = {t.name: t for t in (
               "(from Scryfall's card data, checked daily; delivered at the next refresh or change). Optionally for one format.",
               {"format": {**STRING, "description": "A format as Scryfall names it, such as commander or modern."}},
               {"oracle_id": STRING, "name": STRING, "format": STRING, "old": STRING, "new": STRING, "observed_on": STRING,
-               "source": STRING}, _legality_head, _legality),
+               "source": STRING}, _legality_head, _legality, passes=True),
 )}
 
 
@@ -286,11 +280,16 @@ class Sender:
         if not self._slots.acquire(blocking=False):
             raise Busy("every send slot is busy")
         outcome: dict = {}
+        streams: list = []  # the connection's streams, so the caller can end it
         deadline = time.monotonic() + timeout
+
+        def watch(event: str, info: dict) -> None:
+            if event.endswith(("connect_tcp.complete", "start_tls.complete")):
+                streams.append(info["return_value"])
 
         def work() -> None:
             try:
-                outcome["answer"] = self._send(url, host, headers, body, deadline)
+                outcome["answer"] = self._send(url, host, headers, body, deadline, watch)
             except (Refused, httpx.HTTPError) as exc:
                 outcome["error"] = exc
             except Exception as exc:  # noqa: BLE001  (the class name only: a message can carry the address)
@@ -300,14 +299,21 @@ class Sender:
 
         worker = threading.Thread(target=work, daemon=True, name="event-webhook")
         worker.start()
-        worker.join(timeout + 0.5)
-        if "answer" in outcome:
+        worker.join(timeout)
+        if worker.is_alive():  # still reading headers or a chunk: httpx times out each read, not the whole send
+            for stream in streams:
+                try:
+                    stream.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+                except (OSError, AttributeError):
+                    pass  # already closed
+            worker.join(0.5)
+        if "answer" in outcome and time.monotonic() <= deadline + 0.5:
             return outcome["answer"]
         if "error" in outcome:
             raise outcome["error"]
         raise httpx.ReadTimeout("too slow")  # the worker ends at its own timeouts and gives its slot back
 
-    def _send(self, url: str, host: str, headers: dict, body: bytes, deadline: float) -> tuple[int, bytes]:
+    def _send(self, url: str, host: str, headers: dict, body: bytes, deadline: float, watch) -> tuple[int, bytes]:
         addresses: list = [None]
         if self.transport is None:  # pin: resolve now, refuse anything not public, connect to that address
             try:
@@ -322,7 +328,7 @@ class Sender:
             left = deadline - time.monotonic()
             if left <= 0:
                 break
-            target, extensions, sent = url, {}, dict(headers)
+            target, extensions, sent = url, {"trace": watch}, dict(headers)
             if address is not None:
                 target = str(httpx.URL(url).copy_with(host=address))
                 sent["Host"], extensions["sni_hostname"] = host, host
@@ -447,14 +453,16 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
     else:
         truncated = row.skipped
         old = _open(server_secret, row)
-        if old is not None and old != key:
-            row.previous_secret, row.previous_until = row.secret, now + ROTATION_GRACE
+        if old != key:  # a new key may be the repair: try again from the start
+            row.attempts, row.retry_after = 0, None
+            if old is not None:
+                row.previous_secret, row.previous_until = row.secret, now + ROTATION_GRACE
     row.secret = _box(server_secret).encrypt(key)
     row.credential_kind, row.credential_id = credential.kind, credential.id
-    row.expires_at, row.attempts, row.retry_after, row.skipped = now + ttl, 0, None, False
+    row.expires_at, row.skipped = now + ttl, False
     refresh_before = row.expires_at
     db.commit()
-    dispatch(db, sender, server_secret, user_id)  # what was waiting, including what failed before
+    dispatch(db, sender, server_secret, user_id)  # what is waiting and due
     position = db.scalar(select(EventSubscription.cursor).where(EventSubscription.id == ident))
     return {"resultType": "complete", "id": ident, "refreshBefore": _iso(refresh_before),
             "cursor": None if position is None else str(position), "truncated": truncated}
@@ -516,6 +524,7 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
         return 0
     if row.retry_after and _aware(row.retry_after) > now:
         return 0
+    head = kind.head(db, user_id) if kind.passes else None  # read first: what is added meanwhile stays ahead
     pending = kind.after(db, user_id, row.arguments, position)
     db.commit()  # no lock and no connection held while the endpoint answers
     for item in pending:
@@ -540,6 +549,9 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
         sent += accepted
         attempts = 0
         _save(db, ident, **values)
+    else:
+        if head is not None and len(pending) < BATCH and head > (pending[-1].position if pending else position):
+            _save(db, ident, cursor=head)
     return sent
 
 

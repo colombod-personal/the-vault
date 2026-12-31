@@ -1570,7 +1570,7 @@ Code: `vault/events.py`; tests: `tests/test_mcp_events.py`.
 | Threat | Mitigation |
 |---|---|
 | SSRF, DNS rebinding | https on 443 only, plain host names (no address literals, no userinfo); every resolved address public; the connection goes to the checked address with the host name for TLS; no redirects, no proxy; checked at each send |
-| A slow or dripping receiver ties up the server | each send has a wall-clock limit, DNS included; 8 sends at once across everyone, more are put off; 8 seconds per dispatch |
+| A slow or dripping receiver ties up the server | each send has a wall-clock limit that closes the connection, whatever stage it is at (a DNS lookup still in progress ends with the system resolver's own limit); 8 sends at once across everyone, more are put off; 8 seconds per dispatch |
 | Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 10 subscriptions a person, counted under the account lock |
 | Response oracle | only the challenge is read (64 KiB, never decompressed); errors are fixed words |
 | A read-only connection sends data out | it can only send what it can already read; payloads hold ids and facts, no list, file name or deck name |
@@ -1586,5 +1586,7 @@ send slots, which delays (does not drop) other people's events.
 Security review before merge: a read by a separate agent of the session that wrote it (not a session independent of it, as
 AGENTS.md section 10 asks) found seven defects, all fixed in the same pull request: slow-receiver exhaustion, the
 subscription limit under concurrency, events lost to out-of-order ids, events dropped by a short outage, one address tried,
-an out-of-range `deck_id` stopping delivery, and an over-long URL. **An independent review is still owed**; the pull
+an out-of-range `deck_id` stopping delivery, and an over-long URL. A second round, by further agents of the same session,
+found and led to fixing: headers dripped past the deadline, a deck being created missed, a refresh restarting the retry
+count, old legality changes sent for newly added cards, and expired rows never deleted. **An independent review is still owed**; the pull
 request stays a draft until then.

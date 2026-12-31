@@ -1,10 +1,11 @@
-"""MCP Events: webhook subscriptions for ChatGPT and dots (``vault/events.py``, docs/mcp-events.md).
+"""MCP Events: webhook subscriptions for ChatGPT and dots (``vault/events.py``, docs/mcp-extensions.md).
 
 Driven the way the host does it, against the twin receiver (``twins/webhook_receiver.py``).
 """
 
 import base64
 import json
+import socket
 import time
 import threading
 from datetime import date, timedelta
@@ -20,7 +21,7 @@ from tests.test_mcp_oauth import app, universe  # noqa: F401 - fixtures
 from twins.mcp_client import McpClient
 from twins.webhook_receiver import CALLBACK
 from vault import events
-from vault.models import Card, DeckVersion, Entry, EventSubscription, LegalityChange, User, utcnow
+from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, LegalityChange, User, utcnow
 
 CSV = (Path(__file__).parent / "fixtures" / "collection.csv").read_bytes()
 SECRET = "whsec_" + base64.b64encode(b"k" * 32).decode()
@@ -297,3 +298,103 @@ def test_an_address_that_does_not_connect_is_not_the_only_one_tried(monkeypatch)
     sender = events.Sender(resolver=lambda host: ["2606:4700::1", "93.184.216.34"])
     assert sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}")[0] == 200
     assert tried == ["93.184.216.34", "2606:4700::1"]
+
+
+def test_a_deck_still_being_created_is_waited_for_too(host, receiver, app):
+    deck = save_deck(host, "One")
+    result(host.mcp("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        user_id = db.scalar(select(User.id))
+    writer = app.state.db.sessions()
+    new = Deck(user_id=user_id, name="New", text="1 Opt\n")
+    writer.add(new)
+    writer.flush()
+    writer.add(DeckVersion(deck_id=new.id, text="1 Opt\n", fingerprint="f1", source="saved", created_at=utcnow()))
+    writer.flush()
+    with app.state.db.sessions() as db:
+        db.add(DeckVersion(deck_id=deck["id"], text="1 Duress\n", fingerprint="f2", source="edited", created_at=utcnow()))
+        db.commit()
+
+    def send():
+        with app.state.db.sessions() as db:
+            events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, user_id)
+
+    sending = threading.Thread(target=send)
+    sending.start()
+    sending.join(0.5)
+    assert sending.is_alive() and receiver.events == []
+    new_id = new.id
+    writer.commit()
+    writer.close()
+    sending.join(10)
+    assert [e["data"]["deck_id"] for e in receiver.events] == [new_id, deck["id"]]
+
+
+def test_a_refresh_does_not_start_the_tries_again(host, receiver, app):
+    result(host.mcp("events/subscribe", params()))
+    receiver.fail_next("/mcp-events/*", status=500, times=2)
+    save_deck(host, "Stuck")
+    result(host.mcp("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        row = db.scalar(select(EventSubscription))
+        assert row.attempts == 1 and row.retry_after is not None
+
+
+def test_a_ban_from_before_the_card_was_owned_is_not_news(host, receiver, app):
+    result(host.mcp("events/subscribe", params("legality.changed")))
+    with app.state.db.sessions() as db:
+        db.add(LegalityChange(oracle_id="later", format="commander", old="legal", new="banned", observed_on=date(2026, 12, 1)))
+        db.commit()
+    result(host.mcp("events/subscribe", params("legality.changed")))  # checked while not owned: passed over
+    host.mcp("tools/call", {"name": "import_collection_csv", "arguments": {"csv": CSV.decode(), "confirm": True}})
+    with app.state.db.sessions() as db:
+        entry = db.scalar(select(Entry).limit(1))
+        db.merge(Card(scryfall_id="later-print", oracle_id="later", name="Bought Later", set_code="x", collector_number="1",
+                      updated_at=utcnow()))
+        db.execute(update(Entry).where(Entry.id == entry.id).values(scryfall_id="later-print"))
+        db.commit()
+    result(host.mcp("events/subscribe", params("legality.changed")))
+    assert receiver.events == []
+
+
+def test_expired_subscriptions_are_deleted_by_the_daily_job(host, receiver, app):
+    from vault import retention
+
+    result(host.mcp("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        db.execute(update(EventSubscription).values(expires_at=utcnow() - timedelta(seconds=1)))
+        db.commit()
+        assert retention.apply(db)["event_subscriptions_deleted"] == 1
+
+
+def test_a_receiver_that_drips_its_headers_gives_its_slot_back():
+    server = socket.create_server(("127.0.0.1", 0))
+    done = threading.Event()
+
+    def drip():
+        conn, _ = server.accept()
+        try:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nX-A: ")
+            while not done.wait(0.1):
+                conn.sendall(b"a")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    threading.Thread(target=drip, daemon=True).start()
+
+    class Local(httpx.HTTPTransport):
+        def handle_request(self, request):
+            request.url = request.url.copy_with(scheme="http", host="127.0.0.1", port=server.getsockname()[1])
+            return super().handle_request(request)
+
+    sender = events.Sender(transport=Local())
+    with pytest.raises(httpx.HTTPError):
+        sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}", timeout=0.5)
+    time.sleep(0.2)
+    free = sender._slots._value  # while the server is still dripping
+    done.set()
+    server.close()
+    assert free == events.MAX_CONCURRENT_SENDS

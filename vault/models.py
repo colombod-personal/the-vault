@@ -995,6 +995,25 @@ class ArchidektDeckCache(Base):
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+EVENT_WRITES_LOCK = 7262  # first key of the two-key advisory lock on a person's imports and deck versions (vault.events)
+
+
+def _share_write_lock(connection, user_id: int) -> None:
+    connection.execute(text("SELECT pg_advisory_xact_lock_shared(:space, :user)"), {"space": EVENT_WRITES_LOCK, "user": user_id})
+
+
+@event.listens_for(Import, "before_insert")
+def _import_in_flight(mapper, connection, target) -> None:
+    _share_write_lock(connection, target.user_id)  # before the id is given out; held to the end of the transaction
+
+
+@event.listens_for(DeckVersion, "before_insert")
+def _deck_version_in_flight(mapper, connection, target) -> None:
+    owner = connection.execute(text("SELECT user_id FROM decks WHERE id = :deck"), {"deck": target.deck_id}).scalar()
+    if owner is not None:
+        _share_write_lock(connection, owner)
+
+
 @event.listens_for(Session, "before_flush")
 def _entries_get_their_bucket(session, flush_context, instances):
     """Every new entry lands in the bucket of its folder, whichever code adds it (an import, an assistant's edit, a merge):
