@@ -98,13 +98,14 @@ def _deliver(db: Session, sender: Sender, server_secret: str, user_id: int, iden
     row = db.get(EventSubscription, ident)
     if row is None:
         return 0
-    url, position, failed = row.url, row.cursor, dict(row.failed)
+    url, sealed, position, failed = row.url, row.secret, row.cursor, dict(row.failed)
     keys, kind = _keys(server_secret, row), TYPES.get(row.name)
     # Access is rechecked at delivery: a revoked app or token, or a type that is gone, ends the subscription.
     if not keys or kind is None or not Credential(row.credential_kind, row.credential_id).alive(db, user_id):
         db.commit()
         if not keys or _terminate(sender, url, ident, keys, kind is None, user_id):
-            db.execute(delete(EventSubscription).where(EventSubscription.id == ident))
+            # only as it was read: a refresh with a new connection meanwhile seals the secret again, and keeps it
+            db.execute(delete(EventSubscription).where(EventSubscription.id == ident, EventSubscription.secret == sealed))
             db.commit()
         return 0
     head = kind.head(db, user_id) if kind.passes else None  # read first: what is added meanwhile stays ahead

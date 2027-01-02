@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from . import recovery
@@ -96,8 +96,11 @@ def prune_idempotent_requests(db: Session) -> int:
 
 
 def prune_event_subscriptions(db: Session) -> int:
-    """MCP event subscriptions past their time (at most 24 hours unless renewed): nothing is sent for them any more."""
-    return db.execute(delete(EventSubscription).where(EventSubscription.expires_at <= datetime.now(timezone.utc))).rowcount or 0
+    """MCP event subscriptions past their time (at most 24 hours unless renewed): nothing is sent for them any more.
+    One that somebody else is working on waits for the next run, so this job cannot deadlock with them."""
+    free = (select(EventSubscription.id).where(EventSubscription.expires_at <= datetime.now(timezone.utc))
+            .with_for_update(skip_locked=True))
+    return db.execute(delete(EventSubscription).where(EventSubscription.id.in_(free))).rowcount or 0
 
 
 def apply(db: Session, today: date | None = None) -> dict:

@@ -17,7 +17,7 @@ from unittest import mock
 
 import httpx
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 
 from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
 from tests.test_mcp_modern import ok as result
@@ -715,3 +715,44 @@ def test_an_account_can_be_deleted_while_a_deck_with_old_versions_is_saved(host,
     other.join(10)
     with app.state.db.sessions() as db:
         assert failed == [] and db.get(User, user_id) is None
+
+
+def test_a_subscription_renewed_while_its_end_is_announced_is_kept(host, receiver, app, monkeypatch):
+    result(host.modern("events/subscribe", params()))
+    with app.state.db.sessions() as db:
+        db.execute(update(EventSubscription).values(credential_id=999_999))  # the old connection is gone
+        db.commit()
+    real = app.state.webhooks.post
+
+    def post(*args, **kwargs):
+        monkeypatch.setattr(app.state.webhooks, "post", real)
+        result(host.modern("events/subscribe", params()))  # connected again meanwhile
+        return real(*args, **kwargs)
+    monkeypatch.setattr(app.state.webhooks, "post", post)
+    dispatch(app)
+    with app.state.db.sessions() as db:
+        assert db.scalar(select(EventSubscription.id)) is not None
+
+
+def test_a_subscription_that_lapses_during_its_refresh_says_events_may_be_missing(host, receiver, app, monkeypatch):
+    result(host.modern("events/subscribe", params()))
+    real = locks.lock_account
+
+    def lapse(db, user_id):
+        db.execute(update(EventSubscription).values(expires_at=utcnow() - timedelta(seconds=1)))
+        db.commit()
+        return real(db, user_id)
+    monkeypatch.setattr(events.locks, "lock_account", lapse)
+    assert result(host.modern("events/subscribe", params()))["truncated"] is True
+
+
+def test_the_daily_job_does_not_wait_for_a_subscription_in_use(host, receiver, app):
+    result(host.modern("events/subscribe", params()))
+    with app.state.db.sessions() as holder, app.state.db.sessions() as job:
+        holder.execute(update(EventSubscription).values(expires_at=utcnow() - timedelta(seconds=1)))
+        holder.commit()
+        holder.scalar(select(EventSubscription.id).with_for_update())
+        job.execute(text("SET LOCAL lock_timeout = '1s'"))
+        assert retention.prune_event_subscriptions(job) == 0
+        holder.rollback()
+        assert retention.prune_event_subscriptions(job) == 1

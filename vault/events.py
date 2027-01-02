@@ -211,7 +211,7 @@ def subscribe(db: Session, sender: Sender, server_secret: str, user_id: int, cre
         row = EventSubscription(id=ident, user_id=user_id, name=kind.name, arguments=arguments, url=url, cursor=start, created_at=now)
         db.add(row)
     else:  # a refresh goes on from where it was
-        truncated = row.skipped
+        truncated = row.skipped or oauth_server._aware(row.expires_at) <= utcnow()  # it lapsed meanwhile: deletions went unmarked
         _rotate(row, server_secret, key, now)
     row.secret = box(server_secret).encrypt(key)
     row.credential_kind, row.credential_id = credential.kind, credential.id
