@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import Identity, NativeNonce, User
-from .. import events, locks
+from .. import event_delivery, locks
 from ..privacy import purge_user
 from ..ratelimit import limited
 
@@ -66,9 +66,9 @@ def build_router(get_db, settings) -> APIRouter:
                 db.commit()
             else:
                 locks.lock_account(db, identity.user_id)
-                targets = events.ending(db, settings.session_secret, identity.user_id)
+                targets = event_delivery.ending(db, settings.session_secret, identity.user_id)
                 purge_user(db, identity.user_id)
-                events.notify_ended(request.app.state.webhooks, targets, identity.user_id)
+                event_delivery.notify_ended(request.app.state.webhooks, targets, identity.user_id)
         db.commit()
         code = _sign(settings.session_secret, secrets.token_urlsafe(12))
         return {"url": f"{settings.base_url}/api/facebook/deletion-status?code={code}", "confirmation_code": code}

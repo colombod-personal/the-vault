@@ -27,7 +27,7 @@ from starlette.requests import ClientDisconnect
 
 from . import auth as auth_module
 from . import observability
-from . import events, file_fetch, intake, oauth_clients, oauth_routes, oauth_server, outbound, passkeys, recent_signin, reviewer_routes, rules_live, tokens, uploads
+from . import event_delivery, file_fetch, intake, oauth_clients, oauth_routes, oauth_server, outbound, passkeys, recent_signin, reviewer_routes, rules_live, tokens, uploads, webhook_sender
 from .api import buckets_api, buy_api, catalog_api, deck_api, ideas_api, independence_api, mcp, meta, metadata_api, reset_api, tags_api, v1
 from .api.hal import problem
 from .config import Settings
@@ -104,7 +104,7 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
     app.state.settings = settings
     app.state.client_fetcher = fetcher
     app.state.file_fetcher = file_fetch.FileFetcher(settings.file_intake_hosts, transport, resolver)  # a file a chat app hands over (vault.intake)
-    app.state.webhooks = events.Sender(transport, resolver)  # MCP events (vault.events)
+    app.state.webhooks = webhook_sender.Sender(transport, resolver)  # MCP events (vault.events)
     app.state.email_sender = make_sender(settings, transport)  # None without RESEND_API_KEY: the e-mailed code is then not offered
 
     @app.exception_handler(StarletteHTTPException)
@@ -223,7 +223,7 @@ def create_app(settings: Settings | None = None, *, serve_static: bool = True, t
     def send_events(user_id: int) -> None:
         try:
             with db.sessions() as session:
-                events.dispatch(session, app.state.webhooks, settings.session_secret, user_id)
+                event_delivery.dispatch(session, app.state.webhooks, settings.session_secret, user_id)
         except Exception as exc:  # noqa: BLE001  (a delivery problem must never fail the change that was made)
             logging.getLogger("vault.events").warning("event dispatch failed: %s", type(exc).__name__)
 

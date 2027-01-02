@@ -1565,7 +1565,7 @@ app before it deletes it. Whether the server should also require a human yes at 
 ## MCP events: webhooks to an address the client chose (vault-4q3.3, 2026-12-31)
 
 New: the Vault makes outbound POSTs to a URL a connected app or token holder supplies, and stores its signing key.
-Code: `vault/events.py`, `vault/webhook_sender.py`; tests: `tests/test_mcp_events.py`.
+Code: `vault/events.py`, `vault/event_types.py`, `vault/event_delivery.py`, `vault/webhook_sender.py`; tests: `tests/test_mcp_events.py`.
 
 | Threat | Mitigation |
 |---|---|

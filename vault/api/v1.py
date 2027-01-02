@@ -48,7 +48,7 @@ from ..models import AccessToken, ApiSession, Bucket, Card, CatalogSource, Deck,
 from ..native import LEEWAY as NATIVE_LEEWAY, NativeTokenError, NativeVerifier, ProviderUnavailable
 from ..passkeys import remove_passkey
 from ..prices import compute_values
-from .. import events
+from .. import event_delivery
 from ..privacy import export_archive, purge_user
 from ..ratelimit import limited, per_user
 from ..sharing import accept_invite, create_invite, display_name, incoming_share, invite_again, owned_deck
@@ -267,9 +267,9 @@ def build_router(get_db, current_user, optional_user, settings, verifier: Native
         if body.confirm != DELETE_CONFIRMATION:
             raise HTTPException(400, f'Send {{"confirm": "{DELETE_CONFIRMATION}"}} to delete your account')
         require_live_session(db, request, user.id)  # "Sign out everywhere" may have ended this session since it was authenticated (#347)
-        targets = events.ending(db, request.app.state.settings.session_secret, user.id)
+        targets = event_delivery.ending(db, request.app.state.settings.session_secret, user.id)
         removed = purge_user(db, user.id)
-        events.notify_ended(request.app.state.webhooks, targets, user.id)
+        event_delivery.notify_ended(request.app.state.webhooks, targets, user.id)
         request.session.clear()
         return {"deleted": True, "removed": removed}
 

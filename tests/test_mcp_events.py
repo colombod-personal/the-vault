@@ -23,7 +23,7 @@ from tests.test_mcp_apps_capability import settings  # noqa: F401 - fixtures
 from tests.test_mcp_modern import ok as result
 from tests.test_mcp_oauth import app, make_client, universe  # noqa: F401 - fixtures
 from twins.webhook_receiver import CALLBACK
-from vault import deck_versions, events, locks, pinned, privacy, retention
+from vault import deck_versions, event_delivery, events, file_fetch, locks, pinned, privacy, retention, webhook_sender
 from vault.auth import Profile, find_or_create
 from vault.models import Card, Deck, DeckVersion, Entry, EventSubscription, Identity, Import, LegalityChange, OAuthGrant, RateHit, User, utcnow
 
@@ -64,7 +64,7 @@ def import_csv(client, **extra):
 def dispatch(app):
     """Send what is pending for the one person these tests have, outside any request."""
     with app.state.db.sessions() as db:
-        return events.dispatch(db, app.state.webhooks, app.state.settings.session_secret, db.scalar(select(User.id)))
+        return event_delivery.dispatch(db, app.state.webhooks, app.state.settings.session_secret, db.scalar(select(User.id)))
 
 
 def test_only_the_standard_extension_is_declared_and_only_from_the_revision_that_has_it(host):
@@ -182,15 +182,15 @@ def test_ttl_is_bounded_and_never_infinite(host, receiver):
 
 
 def test_a_private_address_is_never_contacted():
-    sender = events.Sender(resolver=lambda host: ["10.0.0.5"])
-    with pytest.raises(events.Refused):
+    sender = webhook_sender.Sender(resolver=lambda host: ["10.0.0.5"])
+    with pytest.raises(file_fetch.Refused):
         sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}")
 
 
 def test_the_signature_is_standard_webhooks():
     """The published example of the Standard Webhooks specification."""
     key = base64.b64decode("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")
-    assert events.sign(key, "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", b'{"test": 2432232314}') == \
+    assert webhook_sender.sign(key, "msg_p5jXN8AQM9LWM0D4loKWxJek", "1614265330", b'{"test": 2432232314}') == \
         "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
 
 
@@ -230,9 +230,9 @@ def wait_over(app):
 
 def test_an_event_given_up_on_takes_spaced_tries_and_the_next_refresh_says_so(host, receiver, app):
     result(host.modern("events/subscribe", params()))
-    receiver.fail_next("/mcp-events/*", status=500, times=events.GIVE_UP_AFTER)
+    receiver.fail_next("/mcp-events/*", status=500, times=event_delivery.GIVE_UP_AFTER)
     save_deck(host, "Lost")
-    for n in range(2, events.GIVE_UP_AFTER + 1):
+    for n in range(2, event_delivery.GIVE_UP_AFTER + 1):
         with app.state.db.sessions() as db:
             row = db.scalar(select(EventSubscription))
             ((tries, due, _),) = row.failed.values()
@@ -291,7 +291,7 @@ def test_a_receiver_that_drips_is_cut_off_at_the_deadline():
 
     started = time.monotonic()
     with pytest.raises(httpx.TimeoutException):
-        events.Sender(transport=Slow()).post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}", timeout=0.2)
+        webhook_sender.Sender(transport=Slow()).post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}", timeout=0.2)
     assert time.monotonic() - started < 2
 
 
@@ -305,7 +305,7 @@ def test_an_address_that_does_not_connect_is_not_the_only_one_tried(monkeypatch)
         return httpx.Response(200, content=b"{}")
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
-    sender = events.Sender(resolver=lambda host: ["2606:4700::1", "93.184.216.34"])
+    sender = webhook_sender.Sender(resolver=lambda host: ["2606:4700::1", "93.184.216.34"])
     assert sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}")[0] == 200
     assert tried == ["93.184.216.34", "2606:4700::1"]
 
@@ -394,14 +394,14 @@ def test_a_receiver_that_drips_its_headers_gives_its_slot_back():
             request.url = request.url.copy_with(scheme="http", host="127.0.0.1", port=server.getsockname()[1])
             return super().handle_request(request)
 
-    sender = events.Sender(transport=Local())
+    sender = webhook_sender.Sender(transport=Local())
     with pytest.raises(httpx.TimeoutException):
         sender.post(CALLBACK, "sub_x", [b"k" * 32], "msg_1", b"{}", timeout=0.5)
     time.sleep(0.2)
     free = sender._slots._value  # while the server is still dripping
     done.set()
     server.close()
-    assert free == events.MAX_CONCURRENT_SENDS
+    assert free == webhook_sender.MAX_CONCURRENT_SENDS
 
 
 def test_unsubscribing_while_a_batch_goes_out_stops_the_rest(host, receiver, app, monkeypatch):
@@ -465,8 +465,8 @@ def test_losing_access_ends_the_subscription_with_a_terminated_notice(host, rece
     elif how == "account deletion":
         with app.state.db.sessions() as db:
             user_id = db.scalar(select(User.id))
-            targets = events.ending(db, app.state.settings.session_secret, user_id)
-        events.notify_ended(app.state.webhooks, targets, user_id)
+            targets = event_delivery.ending(db, app.state.settings.session_secret, user_id)
+        event_delivery.notify_ended(app.state.webhooks, targets, user_id)
     else:
         with app.state.db.sessions() as db:
             db.execute(update(OAuthGrant).values(access_scopes="write"))
@@ -492,12 +492,12 @@ def test_a_cursor_whose_row_is_gone_says_events_were_skipped(host, receiver, app
 def test_a_stalled_lookup_keeps_counting_against_its_account():
     """The caller gives up at the deadline; the worker still holds a slot, so the account still has it."""
     release = threading.Event()
-    sender = events.Sender(resolver=lambda host: release.wait(10) and [])
+    sender = webhook_sender.Sender(resolver=lambda host: release.wait(10) and [])
     post = lambda owner: sender.post("https://slow.example.com/h", "sub_x", [b"k" * 32], "msg_1", b"{}", 0.1, owner=owner)
     for _ in range(2):
         with pytest.raises(httpx.ReadTimeout):
             post(1)
-    with pytest.raises(events.NotSent):
+    with pytest.raises(webhook_sender.NotSent):
         post(1)
     with pytest.raises(httpx.ReadTimeout):
         post(2)  # someone else still has slots
@@ -551,16 +551,16 @@ def test_a_failing_event_is_retried_on_its_own_and_the_cursor_stays_before_it(ho
 def test_an_endpoint_that_is_down_is_not_tried_for_every_change(host, receiver, app):
     result(host.modern("events/subscribe", params()))
     receiver.fail_next("/mcp-events/*", status=500, times=50)
-    for n in range(events.STOP_AFTER + 3):
+    for n in range(event_delivery.STOP_AFTER + 3):
         save_deck(host, f"Deck {n}", f"{n + 1} Shock\n")
     with app.state.db.sessions() as db:
-        assert len(db.scalar(select(EventSubscription)).failed) == events.STOP_AFTER
+        assert len(db.scalar(select(EventSubscription)).failed) == event_delivery.STOP_AFTER
 
 
 def test_an_event_deleted_before_it_was_sent_is_reported(host, receiver, app):
     result(host.modern("events/subscribe", params()))
-    receiver.fail_next("/mcp-events/*", status=500, times=events.STOP_AFTER)
-    decks = [save_deck(host, f"Deck {n}", f"{n + 1} Shock\n") for n in range(events.STOP_AFTER + 1)]
+    receiver.fail_next("/mcp-events/*", status=500, times=event_delivery.STOP_AFTER)
+    decks = [save_deck(host, f"Deck {n}", f"{n + 1} Shock\n") for n in range(event_delivery.STOP_AFTER + 1)]
     assert host.tool("delete_deck", deck_id=decks[-1]["id"], confirm=True)["result"]["isError"] is False
     assert result(host.modern("events/subscribe", params()))["truncated"] is True
 
@@ -601,7 +601,7 @@ def test_truncated_is_said_for_a_lost_event_only(host, receiver, app, make_clien
 
 @pytest.mark.parametrize("attempts", [5, 1])
 def test_a_failure_that_comes_after_another_request_delivered_is_ignored(host, receiver, app, monkeypatch, attempts):
-    monkeypatch.setattr(events, "GIVE_UP_AFTER", attempts)  # 1: the late failure is also the last one allowed
+    monkeypatch.setattr(event_delivery, "GIVE_UP_AFTER", attempts)  # 1: the late failure is also the last one allowed
     result(host.modern("events/subscribe", params()))
     real, calls = app.state.webhooks.post, []
 
@@ -653,17 +653,17 @@ def test_the_notice_after_deletion_waits_for_a_slot_and_is_signed_with_the_old_k
     result(host.modern("events/subscribe", params(secret=OTHER_SECRET)))  # the receiver still checks with the first
     with app.state.db.sessions() as db:
         user_id = db.scalar(select(User.id))
-        targets = events.ending(db, app.state.settings.session_secret, user_id)
+        targets = event_delivery.ending(db, app.state.settings.session_secret, user_id)
         assert not any("example.com" in key or key.startswith("events") for key in db.scalars(select(RateHit.key)))
     real, tries = app.state.webhooks.post, []
 
     def post(*args, **kwargs):
         tries.append(1)
         if len(tries) == 1:
-            raise events.NotSent()
+            raise webhook_sender.NotSent()
         return real(*args, **kwargs)
     with mock.patch.object(app.state.webhooks, "post", post):
-        events.notify_ended(app.state.webhooks, targets, user_id)
+        event_delivery.notify_ended(app.state.webhooks, targets, user_id)
     assert len(receiver.terminated) == 1
 
 

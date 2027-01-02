@@ -31,7 +31,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 
-from .. import analytics, card_roles, config, deck_ideas, events, experts, mcp_skills, observability
+from .. import analytics, card_roles, config, deck_ideas, event_types, events, experts, mcp_skills, observability
 from ..deck_tools import FORMATS
 from ..models import User
 from . import mcp_modern, mcp_profile, mcp_session, mcp_ui
@@ -1183,7 +1183,7 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
             skill = mcp_skills.entry(params.get("uri"))
             return _result(id_, {"skill": skill}) if skill else _rpc_error(id_, -32602, "Invalid params: unknown skill uri")
         if method == "events/list" and modern is not None:  # the events extension starts at this revision
-            return _result(id_, {"events": events.listing()})
+            return _result(id_, {"events": event_types.listing()})
         if method in ("events/poll", "events/stream") and modern is not None:
             return _rpc_error(id_, events.UNSUPPORTED, "Unsupported: only webhook delivery is offered",
                               {"feature": "deliveryMode", "value": method.split("/")[1]})

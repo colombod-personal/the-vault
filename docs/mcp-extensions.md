@@ -23,7 +23,8 @@ offered: `resources/directory/read` (optional).
 
 ## Events
 
-`vault/events.py` (sending: `vault/webhook_sender.py`).
+`vault/events.py` (subscribing), `vault/event_types.py` (what can be subscribed to), `vault/event_delivery.py` (sending and
+retrying), `vault/webhook_sender.py` (the signed POST).
 
 | Event | Fires when | Read from | Arguments |
 |---|---|---|---|
