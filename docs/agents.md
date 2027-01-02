@@ -114,6 +114,9 @@ batch (older protocol versions) holds 1 to 20 calls; an empty or larger one is r
 claude mcp add --transport http vault --scope user https://<host>/api/mcp   # OAuth: then /mcp in Claude Code, or `claude mcp login vault`
 ```
 
+The same endpoint serves the skills (`skills/list`, `skills/get`) and webhook events (`events/list`, `events/subscribe`,
+`events/unsubscribe`): `docs/mcp-extensions.md`.
+
 Every client has its own format (Codex is TOML, VS Code's root key is `servers`, Cursor and Copilot CLI use `mcpServers`).
 `public/connect.html` and the connection part of `public/llms.txt` are both generated from one list in
 `scripts/build_plugin.py` (`HARNESSES`), so they agree with each other and with the address; the blocks put a token in an

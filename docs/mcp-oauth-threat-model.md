@@ -1561,3 +1561,32 @@ the window. The tools are not core: the compact tool list for the Codex family i
 kept 30 days in a "Recovered" bucket; tags; a share is recoverable on the screen only, because a restore tool would let an injected assistant reopen
 an access the person revoked on purpose). `update_deck` still overwrites (20 saved versions remain). A deleted deck's content is still readable to the
 app before it deletes it. Whether the server should also require a human yes at the tool is still not built; the owner chose recoverability.
+
+## MCP events: webhooks to an address the client chose (vault-4q3.3, 2026-12-31)
+
+New: the Vault makes outbound POSTs to a URL a connected app or token holder supplies, and stores its signing key.
+Code: `vault/events.py`, `vault/event_types.py`, `vault/event_delivery.py`, `vault/webhook_sender.py`; tests: `tests/test_mcp_events.py`.
+
+| Threat | Mitigation |
+|---|---|
+| SSRF, DNS rebinding | https on 443 only, plain host names (no address literals, no userinfo); every resolved address public; the connection goes to the checked address with the host name for TLS; no redirects, no proxy; checked at each send |
+| A slow or dripping receiver ties up the server | each send has a wall-clock limit that closes the connection, whatever stage it is at (a DNS lookup still in progress ends with the system resolver's own limit); 8 sends at once across everyone and 2 per account, more are put off; 8 seconds per dispatch |
+| Flooding a stranger's address | the endpoint echoes a fresh challenge before anything is sent; 30 subscribe calls a minute, 10 verifications a minute per account and destination host (600 across accounts), 10 subscriptions a person, counted under the account lock |
+| Response oracle | only the challenge is read (64 KiB, never decompressed); errors are fixed words |
+| A read-only connection sends data out | it can only send what it can already read; payloads hold ids and facts, no list, file name or deck name |
+| Continued delivery after revocation | the grant or token is checked at every dispatch; gone or expired ends the subscription, with one `terminated` notice that carries no data; no unlimited lifetime |
+| Cross-person tampering or reading | the key includes the person; another person's deck id matches nothing and says nothing |
+| Stored signing keys | encrypted with a key derived from the server secret; never exported; deleted with the account |
+| Web session misuse (CSRF) | subscribing needs a bearer credential, not the session cookie |
+
+Open risks: delivery is at least once (receivers drop repeats by `webhook-id`); two requests at once can send the same event;
+a slow receiver adds up to about 8 seconds to the person's own change, and a few accounts with slow receivers can fill the 8
+send slots, which delays (does not drop) other people's events.
+
+Security review before merge: a read by a separate agent of the session that wrote it (not a session independent of it, as
+AGENTS.md section 10 asks) found seven defects, all fixed in the same pull request: slow-receiver exhaustion, the
+subscription limit under concurrency, events lost to out-of-order ids, events dropped by a short outage, one address tried,
+an out-of-range `deck_id` stopping delivery, and an over-long URL. A second round, by further agents of the same session,
+found and led to fixing: headers dripped past the deadline, a deck being created missed, a refresh restarting the retry
+count, old legality changes sent for newly added cards, and expired rows never deleted. **An independent review is still owed**; the pull
+request stays a draft until then.

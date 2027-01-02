@@ -9,13 +9,14 @@ import json
 import secrets
 import time
 
-from fastapi import APIRouter, Depends, Form, HTTPException
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import Identity, NativeNonce, User
+from .. import event_delivery, locks
 from ..privacy import purge_user
 from ..ratelimit import limited
 
@@ -29,7 +30,7 @@ def build_router(get_db, settings) -> APIRouter:
 
     # -- Facebook data deletion callback (required by Meta for Facebook Login) ----------
     @router.post("/facebook/data-deletion", dependencies=limited("facebook-deletion"))
-    def facebook_data_deletion(signed_request: str = Form(...), db: Session = Depends(get_db)) -> dict:
+    def facebook_data_deletion(request: Request, signed_request: str = Form(...), db: Session = Depends(get_db)) -> dict:
         payload = parse_signed_request(signed_request, settings.facebook_client_secret)
         if payload is None:
             raise HTTPException(400, "Invalid signed_request")
@@ -64,7 +65,10 @@ def build_router(get_db, settings) -> APIRouter:
                 db.delete(identity)
                 db.commit()
             else:
+                locks.lock_account(db, identity.user_id)
+                targets = event_delivery.ending(db, settings.session_secret, identity.user_id)
                 purge_user(db, identity.user_id)
+                event_delivery.notify_ended(request.app.state.webhooks, targets, identity.user_id)
         db.commit()
         code = _sign(settings.session_secret, secrets.token_urlsafe(12))
         return {"url": f"{settings.base_url}/api/facebook/deletion-status?code={code}", "confirmation_code": code}

@@ -17,7 +17,7 @@ import secrets
 from datetime import date, datetime, timezone
 
 from mtg_toolkits.models import CollectionEntry, Condition, Finish
-from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Index, LargeBinary, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, text
+from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Index, LargeBinary, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, select, text
 from sqlalchemy import DDL, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
@@ -624,6 +624,29 @@ class IdempotentRequest(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class EventSubscription(Base):
+    """A webhook an assistant asked for (MCP events/subscribe, vault.events). It ends at ``expires_at``, on unsubscribe,
+    or when the connection that made it is revoked. ``secret`` is the client's signing key, encrypted."""
+
+    __tablename__ = "event_subscriptions"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # derived from (person, url, name, arguments)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    credential_kind: Mapped[str] = mapped_column(String(8))  # grant | token
+    credential_id: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(40))
+    arguments: Mapped[dict] = mapped_column(JSON, default=dict)
+    url: Mapped[str] = mapped_column(String(2048))
+    secret: Mapped[bytes] = mapped_column(LargeBinary)
+    previous_secret: Mapped[bytes | None] = mapped_column(LargeBinary)  # after a rotation, both sign for a short while
+    previous_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cursor: Mapped[int] = mapped_column(BigInteger)  # the last row tried: accepted, given up on, or in ``failed``
+    failed: Mapped[dict] = mapped_column(JSON, default=dict)  # row id -> [tries, unix time of the next one]
+    skipped: Mapped[bool] = mapped_column(Boolean, default=False)  # an event was given up on since the last refresh
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Card(Base):
     """Scryfall printing data for printings someone owns (refreshed by the daily sync)."""
 
@@ -969,6 +992,37 @@ class ArchidektDeckCache(Base):
     deck_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     data: Mapped[dict] = mapped_column(JSONB)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+EVENT_WRITES_LOCK = 7262  # first key of the two-key advisory lock on a person's imports and deck versions (vault.events)
+
+
+def _share_write_lock(connection, user_id: int) -> None:
+    connection.execute(text("SELECT pg_advisory_xact_lock_shared(:space, :user)"), {"space": EVENT_WRITES_LOCK, "user": user_id})
+
+
+def event_rows_removed(db, user_id, name: str, ids, deck_id: int | None = None) -> None:
+    """Rows an event is read from are being deleted: a subscription still owed one of them is told so (``truncated``)."""
+    gone = {str(i) for i in ids}
+    if not gone:
+        return
+    live = select(EventSubscription).where(EventSubscription.user_id == user_id, EventSubscription.name == name,
+                                           EventSubscription.expires_at > utcnow())
+    for row in db.scalars(live.order_by(EventSubscription.id).with_for_update().execution_options(populate_existing=True)):
+        if row.arguments.get("deck_id", deck_id) == deck_id and (row.cursor < max(map(int, gone)) or gone & row.failed.keys()):
+            row.skipped, row.failed = True, {p: v for p, v in row.failed.items() if p not in gone}
+
+
+@event.listens_for(Import, "before_insert")
+def _import_in_flight(mapper, connection, target) -> None:
+    _share_write_lock(connection, target.user_id)  # before the id is given out; held to the end of the transaction
+
+
+@event.listens_for(DeckVersion, "before_insert")
+def _deck_version_in_flight(mapper, connection, target) -> None:
+    owner = connection.execute(text("SELECT user_id FROM decks WHERE id = :deck"), {"deck": target.deck_id}).scalar()
+    if owner is not None:
+        _share_write_lock(connection, owner)
 
 
 @event.listens_for(Session, "before_flush")

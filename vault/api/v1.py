@@ -44,10 +44,11 @@ from .. import deck_tools, lookouts, possible_loops
 from .. import config
 from ..importer import (ImportConflict, ImportError_, ImportOptions, NoSuchBucket, export_collection,
                         import_collection, preview_import as preview_collection_import, user_entries)
-from ..models import AccessToken, ApiSession, Bucket, Card, CatalogSource, Deck, Identity, Import, NativeNonce, OAuthClient, OAuthGrant, OracleCard, Passkey, PriceSnapshot, Share, User
+from ..models import AccessToken, ApiSession, Bucket, Card, CatalogSource, Deck, DeckVersion, Identity, Import, NativeNonce, OAuthClient, OAuthGrant, OracleCard, Passkey, PriceSnapshot, Share, User, event_rows_removed
 from ..native import LEEWAY as NATIVE_LEEWAY, NativeTokenError, NativeVerifier, ProviderUnavailable
 from ..passkeys import remove_passkey
 from ..prices import compute_values
+from .. import event_delivery
 from ..privacy import export_archive, purge_user
 from ..ratelimit import limited, per_user
 from ..sharing import accept_invite, create_invite, display_name, incoming_share, invite_again, owned_deck
@@ -266,7 +267,9 @@ def build_router(get_db, current_user, optional_user, settings, verifier: Native
         if body.confirm != DELETE_CONFIRMATION:
             raise HTTPException(400, f'Send {{"confirm": "{DELETE_CONFIRMATION}"}} to delete your account')
         require_live_session(db, request, user.id)  # "Sign out everywhere" may have ended this session since it was authenticated (#347)
+        targets = event_delivery.ending(db, request.app.state.settings.session_secret, user.id)
         removed = purge_user(db, user.id)
+        event_delivery.notify_ended(request.app.state.webhooks, targets, user.id)
         request.session.clear()
         return {"deleted": True, "removed": removed}
 
@@ -1270,6 +1273,8 @@ def build_router(get_db, current_user, optional_user, settings, verifier: Native
         except recovery.RecoveryError as exc:
             raise HTTPException(exc.status, str(exc)) from None
         db.execute(delete(Share).where(Share.deck_id == deck.id))
+        gone = db.scalars(select(DeckVersion.id).where(DeckVersion.deck_id == deck.id)).all()
+        event_rows_removed(db, user.id, "deck.changed", gone, deck.id)
         db.delete(deck)
         db.commit()
         return {"deleted": True, "recoverable_until": _iso(item.expires_at), "recovery_id": item.id,

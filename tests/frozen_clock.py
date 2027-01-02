@@ -12,6 +12,7 @@ from __future__ import annotations
 # Modules that call ``time.time()`` to pick a per-minute window for a counter.
 FROZEN_CLOCK_MODULES = (
     "vault.ratelimit",       # sign-in and OAuth endpoint limits, the per-user refresh limit
+    "vault.events",          # MCP events/subscribe limit
     "vault.api.catalog_api",  # catalog and deck-analysis limit
     "vault.oauth_clients",   # the shared and per-caller budgets for fetching a client's metadata document
 )

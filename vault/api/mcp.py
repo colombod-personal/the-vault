@@ -28,9 +28,10 @@ from urllib.parse import parse_qs, parse_qsl, quote, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 
-from .. import analytics, card_roles, config, deck_ideas, experts, observability
+from .. import analytics, card_roles, config, deck_ideas, event_types, events, experts, mcp_skills, observability
 from ..deck_tools import FORMATS
 from ..models import User
 from . import mcp_modern, mcp_profile, mcp_session, mcp_ui
@@ -930,8 +931,8 @@ def file_intake_call_fields(tool: Tool, args: dict, headers, settings) -> dict:
             "user_agent": _product_tokens(headers.get("user-agent")), "compact": compact, "apps_ui": apps_ui}
 
 
-def _rpc_error(id_, code: int, message: str) -> dict:
-    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
+def _rpc_error(id_, code: int, message: str, data: dict | None = None) -> dict:
+    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message, **({"data": data} if data else {})}}
 
 
 def _result(id_, result: dict) -> dict:
@@ -1083,6 +1084,18 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
                 "code": -32603, "message": f"Internal error. Try again in a few seconds; if it keeps happening, quote request {rid}.",
                 "data": {"retryAfterSeconds": 5, "requestId": rid}}}
 
+    def change_subscription(request: Request, method: str, params: dict) -> dict:
+        state, app_state = request.state, request.app.state
+        with app_state.db.sessions() as db:
+            user_id = state.user_id
+            if method == "events/unsubscribe":
+                return events.unsubscribe(db, user_id, params, _invalid)
+            if "read" not in state.scopes:
+                raise events.EventError(events.FORBIDDEN, "Forbidden: events need the read scope")
+            credential = events.credential_of(db, getattr(state, "bearer", ""))
+            return events.subscribe(db, app_state.webhooks, app_state.settings.session_secret, user_id, credential,
+                                    params, _invalid)
+
     def session_headers(request: Request) -> dict[str, str]:
         issued = getattr(request.state, "new_session", None)
         return {mcp_session.HEADER: issued} if issued else {}
@@ -1120,8 +1133,7 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
             request.state.new_session = mcp_session.issue(request.app.state.settings.session_secret, ui, compact)
             return _result(id_, {
                 "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False},
-                                 "resources": {"listChanged": False, "subscribe": False}},
+                "capabilities": mcp_modern.capabilities(modern=False),
                 # icons and websiteUrl (MCP 2025-11-25): hosts show the Vault's own gold V instead of a placeholder
                 "serverInfo": {"name": "the-vault", "title": "The Vault", "version": "1",
                                "websiteUrl": request.app.state.settings.base_url,
@@ -1163,7 +1175,23 @@ def build_router(optional_user, resource_metadata: str = "") -> APIRouter:
             return _result(id_, {"resourceTemplates": []})
         if method == "resources/read":
             found = mcp_ui.read(params.get("uri")) if isinstance(params.get("uri"), str) else None
+            found = found or mcp_skills.read(params.get("uri"))
             return _result(id_, found) if found else _rpc_error(id_, -32002, f"Resource not found: {params.get('uri')}")
+        if method == "skills/list":
+            return _result(id_, {"skills": mcp_skills.listing()})
+        if method == "skills/get":
+            skill = mcp_skills.entry(params.get("uri"))
+            return _result(id_, {"skill": skill}) if skill else _rpc_error(id_, -32602, "Invalid params: unknown skill uri")
+        if method == "events/list" and modern is not None:  # the events extension starts at this revision
+            return _result(id_, {"events": event_types.listing()})
+        if method in ("events/poll", "events/stream") and modern is not None:
+            return _rpc_error(id_, events.UNSUPPORTED, "Unsupported: only webhook delivery is offered",
+                              {"feature": "deliveryMode", "value": method.split("/")[1]})
+        if method in ("events/subscribe", "events/unsubscribe") and modern is not None:
+            try:
+                return _result(id_, await run_in_threadpool(change_subscription, request, method, params))
+            except events.EventError as no:
+                return _rpc_error(id_, no.code, no.message, no.data)
         if method == "prompts/list":
             return _result(id_, {"prompts": [{k: p[k] for k in ("name", "title", "description", "arguments")} for p in PROMPTS]})
         if method == "prompts/get":

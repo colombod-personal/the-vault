@@ -16,7 +16,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from . import deck_refresh
-from .models import Deck, DeckVersion
+from .models import Deck, DeckVersion, event_rows_removed
 
 KEEP = 20
 LAST_CHANGE_LISTED = 40  # changes listed in get_deck's last_change; the summary keeps the true totals (#327)
@@ -46,6 +46,7 @@ def record_text(db: Session, deck_id: int, text: str, source: str, now: datetime
     db.flush()
     stale = db.scalars(select(DeckVersion.id).where(DeckVersion.deck_id == deck_id).order_by(DeckVersion.id.desc()).offset(KEEP)).all()
     if stale:
+        event_rows_removed(db, select(Deck.user_id).where(Deck.id == deck_id).scalar_subquery(), "deck.changed", stale, deck_id)
         db.execute(delete(DeckVersion).where(DeckVersion.id.in_(stale)))
     return version
 

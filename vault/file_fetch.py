@@ -8,7 +8,7 @@ step here is built against it (docs/mcp-oauth-threat-model.md, "A file dropped i
 * the host name must belong to the allow-list (``FILE_INTAKE_HOSTS``: a domain and its subdomains); a host that is refused is
   logged by **name only**, never with its path or query, which carry the token;
 * the name is resolved here and **every** address must be public (the same rule as the OAuth metadata fetcher:
-  ``oauth_clients.public_address``: private, loopback, link-local, shared 100.64/10, multicast, metadata, IPv4-mapped
+  ``pinned.public_address``: private, loopback, link-local, shared 100.64/10, multicast, metadata, IPv4-mapped
   and NAT64 forms), and the connection goes to the address that was checked, with the name kept for TLS and the Host
   header, so DNS cannot answer differently between the check and the connection;
 * at most 2 redirects, each one checked against exactly the same rules (a redirect to another host must be on the
@@ -37,7 +37,7 @@ import httpx
 
 from . import config
 from .config import DEFAULT_FILE_INTAKE_HOSTS, DOMAIN, parse_hosts
-from .oauth_clients import interleaved, public_address, system_resolver
+from .pinned import MAX_ADDRESSES, Busy, NotPublic, TooSlow, bounded, public_addresses, request, system_resolver  # noqa: F401
 
 # httpx logs "HTTP Request: GET <url>" at INFO, and the address carries the file's token (and, pinned, it is the IP).
 for _name in ("httpx", "httpcore"):
@@ -47,7 +47,6 @@ FETCH_SECONDS = 15.0
 # What the intake takes from a chat is the one import-size limit (IMPORT_MAX_BYTES, vault.config), the same as every other path.
 MAX_URL = 4096  # signed links are long
 MAX_REDIRECTS = 2
-MAX_ADDRESSES = 3  # of a host's addresses: so many unreachable records cannot hold a fetch for minutes
 MAX_CONCURRENT = 4  # per process
 DEFAULT_HOSTS = parse_hosts(DEFAULT_FILE_INTAKE_HOSTS)
 TEXT_TYPES = ("text/csv", "text/plain", "application/csv", "application/x-csv", "text/x-csv", "text/comma-separated-values",
@@ -245,51 +244,33 @@ class FileFetcher:
     def host_of(self, url: str) -> str:
         return check_url(url, self.hosts)
 
-    def addresses(self, host: str) -> list[str]:
-        try:
-            found = self.resolver(host)
-        except OSError:
-            raise Refused("host does not resolve", host=_host_for_log(host)) from None
-        if not found or not all(public_address(a) for a in found):
-            raise Refused("host resolves to a non-public address", kind="cannot_hand_over", host=_host_for_log(host))
-        return list(found)
-
     # -- the fetch itself --------------------------------------------------------------------------------------------
 
     def fetch(self, handoff: Handoff) -> Fetched:
         """The file's bytes, or ``Refused``. Runs the whole fetch (the DNS lookup too) in a worker the caller waits on for at
         most ``seconds``, so a host that drips its headers or never answers a lookup cannot keep the request."""
         self.host_of(handoff.url)  # the shape and the allow-list first: a refused address starts nothing
-        if not self._slots.acquire(blocking=False):
-            raise Refused("every fetch slot is busy", kind="busy")
-        outcome: dict = {}
-
-        def work() -> None:
-            try:
-                outcome["fetched"] = self._follow(handoff, time.monotonic() + self.seconds)
-            except Refused as exc:
-                outcome["refused"] = exc
-            except Exception as exc:  # noqa: BLE001  (the class name is all that is kept: a message can carry the address)
-                outcome["error"] = type(exc).__name__
-            finally:
-                self._slots.release()
-
-        worker = threading.Thread(target=work, daemon=True, name="file-intake-fetch")
-        worker.start()
-        worker.join(self.seconds + 0.5)
-        if "fetched" in outcome:
-            return outcome["fetched"]
-        if "refused" in outcome:
-            raise outcome["refused"]
-        if "error" in outcome:
-            raise Refused(f"fetch failed: {outcome['error']}")
-        raise Refused("too slow")  # the worker is still running; it ends at its own timeouts and gives its slot back
+        try:
+            return bounded(lambda: self._follow(handoff, time.monotonic() + self.seconds), self.seconds + 0.5, self._slots,
+                           "file-intake-fetch")
+        except Busy:
+            raise Refused("every fetch slot is busy", kind="busy") from None
+        except TooSlow:
+            raise Refused("too slow") from None
+        except Refused:
+            raise
+        except Exception as exc:  # noqa: BLE001  (the class name is all that is kept: a message can carry the address)
+            raise Refused(f"fetch failed: {type(exc).__name__}") from None
 
     def _follow(self, handoff: Handoff, deadline: float) -> Fetched:
         url = handoff.url
         for hop in range(MAX_REDIRECTS + 1):
             host = self.host_of(url) if hop == 0 else self._redirect_host(url)
-            found = self.addresses(host)
+            try:
+                found = public_addresses(self.resolver, host)
+            except NotPublic as exc:
+                kind = "cannot_hand_over" if "non-public" in str(exc) else "fetch_failed"
+                raise Refused(f"host {exc}", kind=kind, host=_host_for_log(host)) from None
             result = self._get(url, host, found, deadline, handoff)
             if isinstance(result, Fetched):
                 return result
@@ -305,48 +286,36 @@ class FileFetcher:
             raise
 
     def _get(self, url: str, host: str, found: list[str], deadline: float, handoff: Handoff) -> Fetched | str:
-        for address in (interleaved(found)[:MAX_ADDRESSES] if self.pin else [None]):
-            if time.monotonic() >= deadline:
-                break
-            try:
-                return self._request(url, host, address, deadline, handoff)
-            except httpx.TransportError:
-                continue
-        raise Refused("no address answered in time", host=_host_for_log(host))
-
-    def _request(self, url: str, host: str, address: str | None, deadline: float, handoff: Handoff) -> Fetched | str:
         # Plain bytes only: a compressed answer is decoded a whole chunk at a time, so a few KB could become tens of MB before the
         # size limit looks at it. No cookie, no authorization, no referrer.
-        target, extensions = url, {}
-        headers = {"Accept": "text/csv,text/plain;q=0.9,*/*;q=0.1", "User-Agent": "TheVault-file-intake/1",
-                   "Accept-Encoding": "identity"}
-        if address is not None:
-            target = str(httpx.URL(url).copy_with(host=address))
-            extensions["sni_hostname"] = host
-            headers["Host"] = host
-        left = max(deadline - time.monotonic(), 0.05)
-        with httpx.Client(transport=self.transport, timeout=httpx.Timeout(left), follow_redirects=False, trust_env=False) as client:
-            with client.stream("GET", target, headers=headers, extensions=extensions) as res:
-                if res.status_code in REDIRECTS:
-                    where = res.headers.get("location", "")
-                    if not where:
-                        raise Refused("redirect without a place", host=_host_for_log(host), status=res.status_code)
-                    return str(httpx.URL(url).join(where))
-                if res.status_code != 200:
-                    raise Refused("the host did not give the file", host=_host_for_log(host), status=res.status_code)
-                content_type = res.headers.get("content-type", "")
-                if not text_like(content_type, handoff):
-                    raise Refused("not a text type", kind="not_text", host=_host_for_log(host))
-                if res.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
-                    raise Refused("Content-Encoding is not identity", host=_host_for_log(host))
-                declared = res.headers.get("content-length", "")
-                if declared.isdigit() and int(declared) > self.max_bytes:
+        def read(res: httpx.Response) -> Fetched | str:
+            if res.status_code in REDIRECTS:
+                where = res.headers.get("location", "")
+                if not where:
+                    raise Refused("redirect without a place", host=_host_for_log(host), status=res.status_code)
+                return str(httpx.URL(url).join(where))
+            if res.status_code != 200:
+                raise Refused("the host did not give the file", host=_host_for_log(host), status=res.status_code)
+            content_type = res.headers.get("content-type", "")
+            if not text_like(content_type, handoff):
+                raise Refused("not a text type", kind="not_text", host=_host_for_log(host))
+            if res.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+                raise Refused("Content-Encoding is not identity", host=_host_for_log(host))
+            declared = res.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > self.max_bytes:
+                raise Refused("too large", kind="too_large", host=_host_for_log(host))
+            body = bytearray()
+            for chunk in res.iter_bytes():  # no decoder: a Content-Encoding other than identity was refused above
+                body += chunk
+                if len(body) > self.max_bytes:
                     raise Refused("too large", kind="too_large", host=_host_for_log(host))
-                body = bytearray()
-                for chunk in res.iter_bytes():  # no decoder: a Content-Encoding other than identity was refused above
-                    body += chunk
-                    if len(body) > self.max_bytes:
-                        raise Refused("too large", kind="too_large", host=_host_for_log(host))
-                    if time.monotonic() > deadline:
-                        raise Refused("too slow", host=_host_for_log(host))
-        return Fetched(bytes(body), _printable(content_type.split(";")[0].strip().lower(), 60))
+                if time.monotonic() > deadline:
+                    raise Refused("too slow", host=_host_for_log(host))
+            return Fetched(bytes(body), _printable(content_type.split(";")[0].strip().lower(), 60))
+
+        try:
+            return request("GET", url, host, found if self.pin else None, read, transport=self.transport, deadline=deadline,
+                           headers={"Accept": "text/csv,text/plain;q=0.9,*/*;q=0.1", "User-Agent": "TheVault-file-intake/1",
+                                    "Accept-Encoding": "identity"})
+        except httpx.TransportError:
+            raise Refused("no address answered in time", host=_host_for_log(host)) from None

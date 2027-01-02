@@ -16,11 +16,11 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from . import recovery
-from .models import CollectionValue, EmailCode, IdempotentRequest, ResetSnapshot, StagedUpload
+from .models import CollectionValue, EmailCode, EventSubscription, IdempotentRequest, ResetSnapshot, StagedUpload
 
 DAILY_DAYS = 90
 WEEKLY_UNTIL = DAILY_DAYS + 182  # six months of weekly points
@@ -95,11 +95,20 @@ def prune_idempotent_requests(db: Session) -> int:
     return db.execute(delete(IdempotentRequest).where(IdempotentRequest.created_at < datetime.now(timezone.utc) - timedelta(hours=24))).rowcount or 0
 
 
+def prune_event_subscriptions(db: Session) -> int:
+    """MCP event subscriptions past their time (at most 24 hours unless renewed): nothing is sent for them any more.
+    One that somebody else is working on waits for the next run, so this job cannot deadlock with them."""
+    free = (select(EventSubscription.id).where(EventSubscription.expires_at <= datetime.now(timezone.utc))
+            .with_for_update(skip_locked=True))
+    return db.execute(delete(EventSubscription).where(EventSubscription.id.in_(free))).rowcount or 0
+
+
 def apply(db: Session, today: date | None = None) -> dict:
     report = {"prices_deleted": prune_price_snapshots(db, today), "values_deleted": prune_collection_values(db, today),
               "uploads_deleted": prune_staged_uploads(db), "reset_snapshots_deleted": prune_reset_snapshots(db),
               "recovery_items_deleted": prune_recovery_items(db),
               "email_codes_deleted": prune_email_codes(db),
-              "idempotent_requests_deleted": prune_idempotent_requests(db)}
+              "idempotent_requests_deleted": prune_idempotent_requests(db),
+              "event_subscriptions_deleted": prune_event_subscriptions(db)}
     db.commit()
     return report

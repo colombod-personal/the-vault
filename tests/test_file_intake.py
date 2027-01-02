@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from tests.test_agents import CSV, V1, agent, bot, call_tool, make_token, rpc  # noqa: F401 - fixtures
 from tests.test_mcp_profile import hello, listed
-from vault import config, file_fetch, intake
+from vault import config, file_fetch, intake, pinned
 from vault.api import mcp, mcp_profile
 from vault.file_fetch import FileFetcher, Handoff, Refused
 from vault.models import Import, StagedUpload
@@ -860,7 +860,7 @@ def test_environment_proxies_are_ignored_by_the_real_client(monkeypatch):
         monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.getsockname()[1]}")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(file_fetch, "public_address", lambda address: True)  # the target is this machine: port 443, nothing there
+    monkeypatch.setattr(pinned, "public_address", lambda address: True)  # the target is this machine: port 443, nothing there
     f = FileFetcher(file_fetch.DEFAULT_HOSTS, None, lambda host: ["127.0.0.1"], seconds=3)
     assert f.pin is True and f.transport is None
     try:

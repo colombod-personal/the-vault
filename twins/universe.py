@@ -24,6 +24,7 @@ from .scryfall import ScryfallTwin
 from .seventeenlands import SeventeenLandsTwin
 from .spellbook import SpellbookTwin
 from .vercel import VercelTwin
+from .webhook_receiver import WebhookReceiverTwin
 from .wizards import WizardsTwin
 
 
@@ -44,10 +45,11 @@ class Universe:
         self.client_hosts = ClientHostTwin()  # where MCP clients publish their OAuth metadata documents
         self.seventeenlands = SeventeenLandsTwin()  # 17Lands' public data sets (jobs/sync_limited.py)
         self.openai_files = OpenAIFilesTwin()  # where ChatGPT serves an attached file from (vault/file_fetch.py)
+        self.webhooks = WebhookReceiverTwin()  # a callback for MCP events (vault/events.py)
         self.twins: dict[str, Twin] = {t.name: t for t in (self.google, self.microsoft, self.apple, self.facebook,
                                                            self.scryfall, self.archidekt, self.vercel, self.spellbook, self.wizards,
                                                            self.github, self.neon, self.resend, self.client_hosts, self.seventeenlands,
-                                                           self.openai_files)}
+                                                           self.openai_files, self.webhooks)}
         self.by_host: dict[str, Twin] = {h: t for t in self.twins.values() for h in t.hosts}
         self.escapes: list[str] = []
         self.transport = httpx.MockTransport(self.handle)
